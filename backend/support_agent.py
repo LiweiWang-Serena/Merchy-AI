@@ -66,7 +66,7 @@ NOTIFY_AGAIN_MINUTES = 10                     # while waiting, remind the team a
 HUMAN_NOTICE = ("A person from our team will reply here. You can keep typing; "
                 "they'll see everything you write.")
 FMT = "%Y-%m-%d %H:%M:%S"
-PROMPT_VERSION = "support-v2"                 # change it whenever build_system_prompt's instructions change
+PROMPT_VERSION = "support-v3"                 # change it whenever build_system_prompt's instructions change
 RETRY_DELAY_SECONDS = 0.5                     # one retry after a temporary error (rate limit, 5xx, timeout)
 TRANSIENT_STATUS = {408, 429, 500, 502, 503, 504}
 BREAKER_THRESHOLD = 3                         # failures in a row before a model is skipped...
@@ -554,7 +554,7 @@ def corrections(conn, limit=8):
             """SELECT content FROM support_messages WHERE conversation_id = ? AND role = 'customer'
                AND id < ? ORDER BY id DESC LIMIT 1""", (r["conversation_id"], r["id"])).fetchone()
         if question:
-            pairs.append({"question": question[0], "answer": r["correction"]})
+            pairs.append({"id": r["id"], "question": question[0], "answer": r["correction"]})
     return pairs
 
 
@@ -565,9 +565,12 @@ def build_system_prompt(settings, knowledge, examples):
 
 How to help:
 - Be warm and natural, like a helpful person at the parts counter. You are an AI assistant, though: say so if asked, and never claim to be a person.
-- Get product, price, stock and order facts from the tools. Never guess them. When you mention a product, include its link path (for example /product?sku=CARB-00123).
+- Get product, price, stock and order facts from the tools. Never guess them. When you mention a product, include its link path exactly as the tool gives it (for example /product?sku=CARB-00123). Never write a full web address with http or a domain.
+- Finding a part: the listings are written in English, so search in English whatever language the customer uses (for example 刹车片 means brake pads). If a search finds nothing, search again with other names for the part (for example "brake pad", "brake shoe", "disc brake") or with the machine model before deciding anything, and mention close matches if there are any.
+- Don't tell a customer we don't have a part too quickly. If two searches find nothing, ask one short question that narrows it down (the make, model, year and engine size, or front or rear) and search again with the answer. Only then say you couldn't find it, and offer to have a person on the team check, since not every part is listed online.
+- Fitment: only say a part fits a machine when its listing says so. Check with get_product and go by its description. If the listing doesn't say, don't guess: ask the customer to compare their model, year and engine size with the listing, or offer to have the team confirm.
 - Answer policy questions only from the store articles below. If they don't cover it, say you're not sure and offer to pass the question to a person on the team (request_human).
-- Don't promise refunds, discounts, delivery dates or exceptions beyond what the articles say.
+- Don't promise refunds, discounts, delivery dates or exceptions beyond what the articles say. When you pass on a policy (shipping times, returns), keep its conditions, such as cut-off times, and words like "usually".
 - Order problems need a person: when the customer says something already went wrong (a wrong, damaged, broken, defective or missing item, a part that doesn't fit, a late or lost package, or they want a refund, return or replacement), explain what the articles say, ask for the order number or photos if useful, and call request_human with a one-line summary in the same reply. Don't only say someone will follow up: call the tool. If they are just asking about a policy, or a what-if, answer it without handing off.
 - When you link a product, use its title as the link text, and don't put punctuation right after the link.
 - Orders: you need the order number and the email used at checkout before you can look one up. Never share details of anyone else's order.
@@ -760,9 +763,15 @@ def chat(conversation_id, message, context_sku=None):
             reply, mode = offline_answer(message, knowledge), "offline"
         else:
             examples = similar_examples(message, examples)
-            system = build_system_prompt(settings, knowledge, examples) + _listing_context(context_sku)
+            listing = _listing_context(context_sku)
+            if listing:
+                trace.details["listing"] = str(context_sku)[:120]
+            system = build_system_prompt(settings, knowledge, examples) + listing
             trace.set_prompt(PROMPT_VERSION, system)
             reply, mode = _answer(client, system, history, message, conversation_id, knowledge), "ai"
+            reply, fixed = tidy_links(reply)
+            if fixed:
+                trace.details["fixed_links"] = fixed
         if mode == "offline":
             trace.status, trace.provider = "offline", "offline"
 
@@ -782,6 +791,16 @@ def chat(conversation_id, message, context_sku=None):
     return {"conversation_id": conversation_id, "reply": reply, "message_id": message_id,
             "customer_message_id": customer_message_id, "needs_human": bool(needs_human),
             "notice": HUMAN_NOTICE if needs_human else None, "mode": mode}
+
+
+_FULL_PRODUCT_LINK = re.compile(r"https?://[^\s()\[\]<>\"']+?(/product\?sku=[A-Za-z0-9._-]+)")
+
+
+def tidy_links(text):
+    """Product links as site paths, which is what the chat window turns into links: the model
+    sometimes writes a full address (http://localhost:5050/product?sku=X) although it's told not to.
+    Returns the text and how many links were changed."""
+    return _FULL_PRODUCT_LINK.subn(r"\1", text or "")
 
 
 TROUBLE_REPLY = ("Sorry, I'm having trouble answering right now. Please try again in a moment, "
@@ -902,19 +921,22 @@ def _answer_pairs(staff=True, limit=300):
             q = conn.execute("SELECT content FROM support_messages WHERE conversation_id = ? AND role = 'customer' "
                              "AND id < ? ORDER BY id DESC LIMIT 1", (r["conversation_id"], r["id"])).fetchone()
             if q:
-                pairs.append({"question": q[0], "answer": r["answer"]})
+                pairs.append({"id": r["id"], "question": q[0], "answer": r["answer"]})
         return pairs
     finally:
         conn.close()
 
 
 def similar_examples(message, fallback):
-    """The admin's corrections closest in meaning to this message, or the latest ones."""
+    """The admin's corrections closest in meaning to this message, or the latest ones. Which ones
+    were shown to the model, and how they were picked, goes into the reply's trace."""
     try:
         found = retrieval.similar_answers(message, _answer_pairs(staff=False), k=4)
     except Exception:
         found = []
-    return [{"question": f["question"], "answer": f["answer"]} for f in found] or fallback
+    chosen = found or fallback
+    tracing.note_examples(chosen, "similar" if found else "latest" if fallback else "none")
+    return [{"question": f["question"], "answer": f["answer"]} for f in chosen]
 
 
 def _listing_context(sku):
@@ -992,6 +1014,9 @@ def suggest_reply_with_sources(conversation_id):
             draft = _answer(client, system, turns, ask, conversation_id, article_fallback=False)
         finally:
             _drafting.discard(conversation_id)
+        draft, fixed = tidy_links(draft)
+        if fixed:
+            trace.details["fixed_links"] = fixed
     _store_trace(trace, None, False)
     if draft == TROUBLE_REPLY:
         raise ValueError("The AI service didn't answer. Try again in a moment.")

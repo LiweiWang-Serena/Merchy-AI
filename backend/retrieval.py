@@ -257,8 +257,8 @@ def similar_answers(text, pairs, k=3, threshold=None):
     if not text or not pairs:
         return []
     try:
-        pairs = [{"question": scrub(p["question"]), "answer": scrub(p["answer"])} for p in pairs
-                 if (p.get("question") or "").strip() and (p.get("answer") or "").strip()]
+        pairs = [{**p, "question": scrub(p["question"]), "answer": scrub(p["answer"])} for p in pairs
+                 if (p.get("question") or "").strip() and (p.get("answer") or "").strip()]   # keeps an id
         path = CACHE_DIR / "answers_cache.json"
         cached = json.loads(path.read_text()) if path.exists() else {}
         missing = list(dict.fromkeys(p["question"] for p in pairs if p["question"] not in cached))

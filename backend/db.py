@@ -180,6 +180,7 @@ SCHEMA = [
         output_tokens INTEGER NOT NULL DEFAULT 0,
         tools_json TEXT,
         attempts_json TEXT,
+        details_json TEXT,
         error TEXT,
         handoff INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL)""",
@@ -201,6 +202,7 @@ ADDED_COLUMNS = [
     ("support_conversations", "notified_at", "TEXT"),
     ("support_messages", "customer_rating", "INTEGER"),   # the customer's thumbs up (1) or down (-1)
     ("support_messages", "review_score", "INTEGER"),      # the team's score from 1 to 5
+    ("support_traces", "details_json", "TEXT"),           # examples used, listing context, fixed links
 ]
 
 _schema_ready = set()

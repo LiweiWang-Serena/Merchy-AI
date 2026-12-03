@@ -702,3 +702,61 @@ def test_backups_come_from_the_settings_in_order():
     assert [label for label, _, _ in found] == ["gemini:gemini-backup", "deepseek:deepseek-chat", "local:qwen-3b"]
     assert (deepseek.base_url, deepseek.model) == ("https://api.deepseek.com", "deepseek-chat")
     assert (local.base_url, local.model, local.timeout) == ("http://llm:8080/v1", "qwen-3b", 180)
+
+
+# ---- Prompt v3: search before saying no, fitment from the listing, policies with their conditions ----
+
+def test_v3_instructions_search_again_ask_before_saying_no_and_keep_conditions():
+    prompt = support_agent.build_system_prompt(support_agent.DEFAULT_SETTINGS, [], [])
+    assert support_agent.PROMPT_VERSION == "support-v3"
+    assert "search in English whatever language the customer uses" in prompt
+    assert "search again with other names for the part" in prompt
+    assert "ask one short question that narrows it down" in prompt
+    assert "only say a part fits a machine when its listing says so" in prompt
+    assert "keep its conditions, such as cut-off times" in prompt
+    assert "Never write a full web address" in prompt
+
+
+def test_the_trace_shows_which_corrections_were_used_as_examples():
+    with temp_database():
+        fake = FakeClaude(*[response("end_turn", text("Hmm, maybe?")) for _ in range(3)])
+        with claude(fake):
+            first = support_agent.chat(None, "Do you ship to Canada?")
+            support_agent.review_message(first["message_id"], score=2, correction="Not yet, sorry! US only for now.")
+            support_agent.chat(None, "Shipping to Toronto?")              # no embeddings in tests: the latest ones
+            original = support_agent.retrieval.similar_answers
+            support_agent.retrieval.similar_answers = lambda text, pairs, k: [{**pairs[0], "score": 0.91}]
+            try:
+                support_agent.chat(None, "Can you send it to Vancouver?")
+            finally:
+                support_agent.retrieval.similar_answers = original
+        first_trace, latest, similar = [json.loads(t["details_json"] or "{}") for t in saved_traces()]
+        by_prompt = tracing.metrics(days=7)["by_prompt"]
+    assert first_trace["examples"] == [] and first_trace["examples_source"] == "none" and "listing" not in first_trace
+    assert latest["examples_source"] == "latest"
+    assert latest["examples"] == [{"id": first["message_id"], "question": "Do you ship to Canada?", "score": None}]
+    assert similar["examples_source"] == "similar" and similar["examples"][0]["score"] == 0.91
+    assert [(v["prompt_version"], v["replies"]) for v in by_prompt] == [(support_agent.PROMPT_VERSION, 3)]
+
+
+def test_full_web_addresses_for_products_become_site_paths():
+    assert support_agent.tidy_links("See https://shop.test/product?sku=A-1.") == ("See /product?sku=A-1.", 1)
+    assert support_agent.tidy_links("Also on https://www.ebay.com/itm/123") == ("Also on https://www.ebay.com/itm/123", 0)
+    reply = "Yes: [Rear Brake Cable](http://localhost:5050/product?sku=MOTO-BRK-180) is in stock."
+    with temp_database(), claude(FakeClaude(response("end_turn", text(reply)))):
+        result = support_agent.chat(None, "Rear brake cable?")
+        [trace] = saved_traces()
+    assert result["reply"] == "Yes: [Rear Brake Cable](/product?sku=MOTO-BRK-180) is in stock."
+    assert json.loads(trace["details_json"])["fixed_links"] == 1
+
+
+def test_the_trace_notes_when_the_customer_wrote_from_a_product_page():
+    with temp_database():
+        demo_catalog.install(50, backup=False)
+        sku = db.get_connection().execute("SELECT sku FROM products LIMIT 1").fetchone()[0]
+        fake = FakeClaude(response("end_turn", text("It fits the machines named in the listing.")))
+        with claude(fake):
+            support_agent.chat(None, "Does this fit my bike?", context_sku=sku)
+        [trace] = saved_traces()
+    assert json.loads(trace["details_json"])["listing"] == sku
+    assert "The customer is writing from this listing" in fake.calls[0]["system"]

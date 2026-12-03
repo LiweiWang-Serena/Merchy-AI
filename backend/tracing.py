@@ -4,7 +4,9 @@ Tracing for the AI support assistant: one record per AI reply.
 Every reply the assistant writes leaves a row in support_traces: which provider and model answered
 (and which ones failed before it), the prompt version, how long the reply took, how many model calls
 and tokens it used, each tool it ran with its timing and outcome, the last error, and whether the
-conversation went to a person. The Support page shows the trace under each answer, and metrics()
+conversation went to a person; and in `details`, which of the team's corrections were shown to the
+model as examples, whether the customer wrote from a product page, and any links that were fixed.
+The Support page shows the trace under each answer, and metrics()
 turns the rows into the numbers at the top of the page.
 
 Recording is ambient: support_agent opens a trace with recording(), and the code that talks to a model
@@ -42,6 +44,7 @@ class Trace:
         self.llm_calls = self.input_tokens = self.output_tokens = 0
         self.tools, self.attempts = [], []
         self.side_effects = {}                # tool name -> result, so a backup model doesn't repeat an action
+        self.details = {}                     # examples used, listing context, fixed links
         self.error = None
         self.latency_ms = None
 
@@ -94,6 +97,17 @@ def record_tool(name, args, result, ms, reused=False):
     trace.tools.append(entry)
 
 
+def note_examples(examples, source):
+    """Which of the team's corrections were shown to the model as examples: picked as the closest in
+    meaning to the message ("similar"), or the latest ones when none was close ("latest")."""
+    trace = current()
+    if trace is None:
+        return
+    trace.details["examples_source"] = source
+    trace.details["examples"] = [{"id": e.get("id"), "question": mask(str(e.get("question") or ""))[:120],
+                                  "score": e.get("score")} for e in examples]
+
+
 def mask(value):
     """Hides most of an email address: buyer@example.com -> b***@example.com."""
     if isinstance(value, str):
@@ -136,23 +150,25 @@ def save(conn, trace, message_id, handoff=False):
         conn.execute(
             """INSERT INTO support_traces (conversation_id, message_id, kind, status, provider, model, served_by,
                    prompt_version, prompt_hash, latency_ms, llm_calls, input_tokens, output_tokens, tools_json,
-                   attempts_json, error, handoff, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   attempts_json, details_json, error, handoff, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (trace.conversation_id, message_id, trace.kind, trace.status, trace.provider, trace.model,
              trace.served_by, trace.prompt_version, trace.prompt_hash, trace.latency_ms, trace.llm_calls,
              trace.input_tokens, trace.output_tokens, json.dumps(trace.tools), json.dumps(trace.attempts),
-             trace.error, 1 if handoff else 0, trace.created_at))
+             json.dumps(trace.details) if trace.details else None, trace.error, 1 if handoff else 0,
+             trace.created_at))
     except Exception:
         logger.exception("Couldn't save the trace for conversation %s", trace.conversation_id)
 
 
 def _parse(row):
     trace = dict(row)
-    for column, key in (("tools_json", "tools"), ("attempts_json", "attempts")):
+    for column, key, empty in (("tools_json", "tools", "[]"), ("attempts_json", "attempts", "[]"),
+                               ("details_json", "details", "{}")):
         try:
-            trace[key] = json.loads(trace.pop(column) or "[]")
+            trace[key] = json.loads(trace.pop(column, None) or empty)
         except ValueError:
-            trace[key] = []
+            trace[key] = json.loads(empty)
     trace["handoff"] = bool(trace.get("handoff"))
     return trace
 
@@ -216,17 +232,21 @@ def metrics(conn=None, days=7):
     since = (datetime.now() - timedelta(days=days)).strftime(FMT)
     try:
         rows = [dict(r) for r in conn.execute(
-            """SELECT t.status, t.model, t.latency_ms, t.input_tokens, t.output_tokens, t.tools_json, t.handoff,
-                      m.customer_rating, m.review_score
+            """SELECT t.status, t.model, t.prompt_version, t.latency_ms, t.input_tokens, t.output_tokens,
+                      t.tools_json, t.handoff, m.customer_rating, m.review_score
                FROM support_traces t LEFT JOIN support_messages m ON m.id = t.message_id
                WHERE t.kind = 'chat' AND t.created_at >= ? ORDER BY t.id""", (since,)).fetchall()]
     finally:
         if own:
             conn.close()
-    result = {"days": days, **_summarise(rows)}
-    models = {}
-    for row in rows:
-        name = row["model"] or ("offline" if row["status"] == "offline" else "unknown")
-        models.setdefault(name, []).append(row)
-    result["by_model"] = [{"model": name, **_summarise(group)} for name, group in sorted(models.items())]
-    return result
+    def groups(column):
+        found = {}
+        for row in rows:
+            name = row[column] or ("offline" if row["status"] == "offline" else "unknown")
+            found.setdefault(name, []).append(row)
+        return sorted(found.items())
+
+    return {"days": days, **_summarise(rows),
+            "by_model": [{"model": name, **_summarise(group)} for name, group in groups("model")],
+            # Compare prompt versions on live traffic: errors, latency, tokens, thumbs and scores per version
+            "by_prompt": [{"prompt_version": name, **_summarise(group)} for name, group in groups("prompt_version")]}

@@ -177,6 +177,7 @@
   <section>
     <h2>How the assistant is doing <span class="muted">(last 7 days)</span></h2>
     <div class="metrics" id="metrics"><p class="hint">Loading…</p></div>
+    <p class="hint" id="metrics-by-prompt" hidden></p>
     <p class="hint">From the trace of each AI reply, the customers' thumbs in the chat and your scores below.</p>
   </section>
 
@@ -306,28 +307,55 @@ function renderMetrics(m) {
   ];
   $("metrics").innerHTML = cards.map(([k, v, bad]) =>
     `<div class="metric${bad ? " bad" : ""}"><div class="v">${esc(v)}</div><div class="k">${esc(k)}</div></div>`).join("");
+  // With more than one prompt version in the period, compare them side by side.
+  const versions = (m.by_prompt || []).filter(v => v.prompt_version !== "offline");
+  $("metrics-by-prompt").hidden = versions.length < 2;
+  $("metrics-by-prompt").textContent = versions.length < 2 ? "" : "By prompt version: " + versions.map(v => {
+    const r = v.customer_feedback.up + v.customer_feedback.down;
+    return `${v.prompt_version}: ${num(v.replies)} replies, failed ${share(v.error_rate)}, `
+      + `typical ${seconds(v.latency_ms.p50)}, helpful ${r ? share(v.customer_feedback.positive_rate) : "—"}, `
+      + `your score ${v.review.count ? v.review.average.toFixed(1) : "—"}`;
+  }).join(" · ");
 }
 
 async function loadMetrics() {
   try { renderMetrics(await call("/support/metrics?days=7")); } catch { /* keep the last numbers */ }
 }
 
-// One line under an AI answer: model, time, tokens, tools, and what went wrong if anything did.
+// A tool call with what it looked up: search_products("brake pads"), get_product(SKU), check_order(#123)
+function toolText(x) {
+  const a = x.args || {};
+  const arg = a.query != null ? `"${a.query}"` : a.sku != null ? a.sku : a.order_number != null ? `#${a.order_number}` : "";
+  return esc(x.name) + (arg ? `(${esc(String(arg))})` : "") + (x.ok ? "" : " (failed)") + (x.reused ? " (not repeated)" : "");
+}
+
+// One line under an AI answer (model, time, tokens, tools with their search terms, status), and,
+// when opened, what went into it: failed attempts, the corrections used as examples, the listing
+// the customer wrote from, fixed links and the prompt version.
 function traceHtml(t) {
   if (!t) return "";
+  const d = t.details || {};
   const parts = [];
   if (t.status !== "offline" && t.model) parts.push(esc(t.model));
   if (t.latency_ms !== null && t.latency_ms !== undefined) parts.push(seconds(t.latency_ms));
   if (t.input_tokens || t.output_tokens) parts.push(`${num(t.input_tokens)} in / ${num(t.output_tokens)} out tokens`);
-  if (t.tools.length) parts.push("tools: " + t.tools.map(x =>
-    esc(x.name) + (x.ok ? "" : " (failed)") + (x.reused ? " (not repeated)" : "")).join(", "));
+  if (t.tools.length) parts.push("tools: " + t.tools.map(toolText).join(", "));
   const status = { fallback: "answered by a backup", failed: "every AI model failed", offline: "offline mode" }[t.status];
   if (status) parts.push(t.status === "offline" ? status : `<span class="bad">${status}</span>`);
-  const title = t.prompt_version ? ` title="Prompt ${esc(t.prompt_version)} (${esc(t.prompt_hash || "")})"` : "";
-  const failures = t.attempts.filter(a => !a.ok);
-  if (!failures.length) return `<div class="trace"${title}>${parts.join(" · ")}</div>`;
-  return `<details class="trace"${title}><summary>${parts.join(" · ")}</summary>
-    <ul>${failures.map(a => `<li>${esc(a.model)}: ${esc(a.error || "failed")}</li>`).join("")}</ul></details>`;
+
+  const items = t.attempts.filter(a => !a.ok).map(a => `${esc(a.model)}: ${esc(a.error || "failed")}`);
+  const examples = d.examples || [];
+  items.push(examples.length
+    ? `Used ${num(examples.length)} of your corrected answers as examples (${d.examples_source === "similar" ? "closest in meaning" : "the latest ones"}): `
+      + examples.map(e => `“${esc(e.question)}”` + (e.score != null ? ` (${Number(e.score).toFixed(2)})` : "")).join(", ")
+    : (t.prompt_version ? "No corrected answers were used as examples." : ""));
+  if (d.listing) items.push(`Written from the listing ${esc(d.listing)}: its description was included.`);
+  if (d.fixed_links) items.push(`Changed ${num(d.fixed_links)} full web address${d.fixed_links > 1 ? "es" : ""} to the product path.`);
+  if (t.prompt_version) items.push(`Prompt ${esc(t.prompt_version)} (${esc(t.prompt_hash || "")})`);
+  const shown = items.filter(Boolean);
+  if (!shown.length) return `<div class="trace">${parts.join(" · ")}</div>`;
+  return `<details class="trace"><summary>${parts.join(" · ")}</summary>
+    <ul>${shown.map(i => `<li>${i}</li>`).join("")}</ul></details>`;
 }
 
 let conversations = [];
