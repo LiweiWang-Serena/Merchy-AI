@@ -10,7 +10,7 @@
   :root { --blue: #2F5F8F; --blue-deep: #234A70; --blue-wash: #EAF1F8; --blue-line: #C9DAEA; --alert: var(--out, #B3261E); }
   [hidden] { display: none !important; }   /* .button-row's display: flex would otherwise show hidden rows */
   .intro { max-width: 72ch; }
-  .status-line { border: 1px solid var(--rule); border-radius: 4px; padding: 12px 16px; max-width: 860px; }
+  .status-line { border: 1px solid var(--rule); border-radius: 4px; padding: 12px 16px; }
   .status-line.off { border-color: var(--brass-dim); }
   .badge { font: 600 11.5px var(--sans); border-radius: 3px; padding: 2px 7px; white-space: nowrap; }
   .badge.human { background: rgba(179,38,30,.1); color: var(--alert); }
@@ -76,7 +76,7 @@
 
   .reply-box { border-top: 1px solid var(--row); padding: 10px 16px 12px; background: #fff; position: relative; }
   .reply-tools { display: flex; gap: 8px; align-items: center; margin-bottom: 6px; font-size: 12.5px; color: var(--dim); }
-  .reply-tools button { font-size: 12.5px; padding: 3px 9px; }
+  .reply-tools button { font-size: 12.5px; padding: 3px 9px; white-space: nowrap; }
   .reply-tools .keys { margin-left: auto; }
   .reply-box textarea, .bubble textarea, .editor textarea, .editor input, .settings textarea, .settings input {
     width: 100%; box-sizing: border-box; padding: 9px 11px; border: 1px solid var(--rule); border-radius: 3px;
@@ -114,7 +114,7 @@
     .pane { min-height: 70vh; }
     .bubble { max-width: 92%; }
   }
-  .teach { margin-top: 28px; max-width: 900px; }
+  .teach { margin-top: 0; }
   .teach-tabs { display: flex; gap: 4px; border-bottom: 2px solid var(--blue); }
   .teach-tab { border: 1px solid var(--blue-line); border-bottom: 0; border-radius: 6px 6px 0 0; padding: 9px 16px;
                background: var(--blue-wash); color: var(--blue-deep); font: 600 14px var(--sans); cursor: pointer; }
@@ -135,25 +135,54 @@
   .editor-box > summary { cursor: pointer; padding: 11px 0; font: 600 14px var(--sans); color: var(--blue-deep); }
   .editor-box .editor { margin-top: 0; padding-bottom: 14px; }
   @media (prefers-reduced-motion: reduce) { .article > summary::before { transition: none; } }
-  .editor, .settings { max-width: 860px; display: grid; gap: 10px; margin-top: 4px; }
+  .editor, .settings { display: grid; gap: 10px; margin-top: 4px; }
   .editor textarea { min-height: 110px; }
   .settings textarea { min-height: 70px; }
   .settings label, .editor label { font-size: 13px; color: var(--dim); }
 
+  /* Page sections: Inbox, Quality, Knowledge */
+  .page-tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--blue-line); margin: 0 0 16px; }
+  .page-tab { display: inline-flex; align-items: center; gap: 6px; background: none; border: 0;
+              border-bottom: 3px solid transparent; margin-bottom: -1px; padding: 10px 18px;
+              font: 600 15px var(--sans); color: var(--dim); cursor: pointer; }
+  .page-tab:hover { color: var(--blue-deep); }
+  .page-tab.on { color: var(--blue-deep); border-bottom-color: var(--blue); }
+  .page-tab:focus-visible { outline: 3px solid var(--blue); outline-offset: 2px; border-radius: 4px; }
+  .page-tab .count { min-width: 18px; padding: 0 5px; border-radius: 9px; background: var(--alert); color: #fff;
+                     font: 700 11px/18px var(--sans); text-align: center; }
+  .page-panel .status-line + h2 { margin-top: 22px; }
+  .rubric { display: grid; grid-template-columns: auto 1fr; gap: 6px 14px; margin: 8px 0 0; font-size: 14px; }
+  .rubric dt { font-weight: 700; color: var(--blue-deep); }
+  .rubric dd { margin: 0; }
+
+  /* Feedback after an action: a toast at the bottom of the window, seen wherever the button was */
+  #msg { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); z-index: 50; margin: 0;
+         max-width: min(560px, calc(100vw - 32px)); padding: 10px 16px; border: 0; border-radius: 8px;
+         background: var(--ink); color: #fff; font: 14px/1.45 var(--sans); box-shadow: 0 8px 24px rgba(0,0,0,.18); }
+  #msg.ok { background: #1b5e3b; color: #fff; }
+  #msg.error { background: var(--alert); color: #fff; }
+  #msg:empty { display: none; }
+
   /* How the assistant is doing, and each answer's trace and scores */
-  .metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; max-width: 1100px; margin-top: 10px; }
+  .metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; margin-top: 10px; }
   .metric { border: 1px solid var(--blue-line); border-radius: 6px; padding: 8px 12px; background: #fff; }
   .metric .v { font: 600 18px var(--sans); color: var(--ink); }
   .metric .k { font-size: 12px; color: var(--dim); }
   .metric.bad { border-color: rgba(179,38,30,.35); }
   .metric.bad .v { color: var(--alert); }
-  .review .score { min-width: 30px; }
-  .rubric-line { font-size: 12px; color: var(--dim); text-align: right; margin-top: 4px; }
+  .bubble .meta { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: baseline; gap: 2px 10px; margin-top: 6px; }
+  .bubble .meta .trace { margin-top: 0; }
+  .review { margin-top: 4px; }
+  .review .score { min-width: 28px; padding: 2px 6px; }
+  .score-set { display: inline-flex; gap: 4px; align-items: center; }
+  .score-chip { background: none; border: 1px solid var(--blue-line); border-radius: 12px; color: var(--blue-deep); cursor: pointer; }
+  .score-chip:hover { border-color: var(--blue); }
+  .review[data-state="done"] .score-set, .review[data-state="open"] .score-chip { display: none; }
   .trace { margin-top: 6px; font-size: 12px; color: var(--dim); text-align: right; }
   .trace .bad { color: var(--alert); }
   .trace summary { cursor: pointer; }
   .trace ul { margin: 4px 0 0; padding: 0; list-style: none; overflow-wrap: anywhere; }
-  .cust { font-size: 12px; text-align: right; margin-top: 4px; color: var(--in); }
+  .cust { font-size: 12px; color: var(--in); }
   .cust.down { color: var(--alert); }
 
 </style>
@@ -171,18 +200,29 @@
 </header>
 
 <main>
-  <div class="msg" id="msg" aria-live="polite"></div>
-  <div class="status-line" id="status"></div>
+  <div class="msg" id="msg" role="status" aria-live="polite"></div>
 
-  <section>
+  <nav class="page-tabs" role="tablist" aria-label="Support sections">
+    <button class="page-tab on" type="button" role="tab" id="page-tab-inbox" data-section="inbox"
+            aria-controls="page-inbox" aria-selected="true">Inbox<span class="count" id="tab-count-waiting" hidden></span></button>
+    <button class="page-tab" type="button" role="tab" id="page-tab-quality" data-section="quality"
+            aria-controls="page-quality" aria-selected="false" tabindex="-1">Quality</button>
+    <button class="page-tab" type="button" role="tab" id="page-tab-knowledge" data-section="knowledge"
+            aria-controls="page-knowledge" aria-selected="false" tabindex="-1">Knowledge</button>
+  </nav>
+
+  <section class="page-panel" id="page-quality" role="tabpanel" aria-labelledby="page-tab-quality" hidden>
+    <div class="status-line" id="status"></div>
     <h2>How the assistant is doing <span class="muted">(last 7 days)</span></h2>
     <div class="metrics" id="metrics"><p class="hint">Loading…</p></div>
     <p class="hint" id="metrics-by-prompt" hidden></p>
-    <p class="hint">From the trace of each AI reply, the customers' thumbs in the chat and your scores below.</p>
+    <p class="hint">From the trace of each AI reply, the customers' thumbs in the chat and your scores in the Inbox.</p>
+    <h2>How to score the AI's answers</h2>
+    <dl class="rubric" id="rubric"></dl>
+    <p class="hint">For a 3 or lower, write the answer you'd want: the assistant follows it as an example from then on.</p>
   </section>
 
-  <section>
-    <h2>Conversations</h2>
+  <section class="page-panel" id="page-inbox" role="tabpanel" aria-labelledby="page-tab-inbox">
     <div class="inbox">
       <nav class="threads" aria-label="Conversations">
         <div class="tabs" role="tablist" id="tabs">
@@ -202,7 +242,7 @@
     </div>
   </section>
 
-  <section class="teach">
+  <section class="page-panel teach" id="page-knowledge" role="tabpanel" aria-labelledby="page-tab-knowledge" hidden>
     <div class="teach-tabs" role="tablist" aria-label="Teach the assistant">
       <button class="teach-tab on" type="button" role="tab" aria-selected="true" aria-controls="panel-articles" id="tab-articles">Knowledge articles <span class="muted" id="article-count"></span></button>
       <button class="teach-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-settings" id="tab-settings">Name, greeting and tone</button>
@@ -255,7 +295,41 @@
 const $ = id => document.getElementById(id);
 let editingId = null;
 
-function note(text, kind = "") { $("msg").className = "msg" + (kind ? " " + kind : ""); $("msg").textContent = text; }
+// Feedback after an action, as a toast at the bottom of the window. A progress message ("Writing...")
+// stays until the next one; results fade after a few seconds, errors a little later.
+let supportNoteTimer = null;
+function note(text, kind = "") {
+  const el = $("msg");
+  el.className = "msg" + (kind ? " " + kind : "");
+  el.textContent = text;
+  clearTimeout(supportNoteTimer);
+  if (kind) supportNoteTimer = setTimeout(() => { el.textContent = ""; }, kind === "error" ? 10000 : 5000);
+}
+
+// Page sections: Inbox (replying to customers), Quality (how the assistant is doing), Knowledge
+// (articles and settings). The section is kept in the address (#quality), so a refresh stays there.
+const SUPPORT_SECTIONS = ["inbox", "quality", "knowledge"];
+function showSection(name, focus) {
+  if (!SUPPORT_SECTIONS.includes(name)) name = "inbox";
+  for (const section of SUPPORT_SECTIONS) {
+    const on = section === name, tabEl = $(`page-tab-${section}`);
+    tabEl.classList.toggle("on", on);
+    tabEl.setAttribute("aria-selected", String(on));
+    tabEl.tabIndex = on ? 0 : -1;
+    $(`page-${section}`).hidden = !on;
+  }
+  if (focus) $(`page-tab-${name}`).focus();
+  history.replaceState(null, "", location.pathname + location.search + (name === "inbox" ? "" : `#${name}`));
+  if (name === "quality") loadMetrics();
+}
+document.querySelectorAll(".page-tab").forEach(t => {
+  t.onclick = () => showSection(t.dataset.section);
+  t.onkeydown = e => {
+    const i = SUPPORT_SECTIONS.indexOf(t.dataset.section), n = SUPPORT_SECTIONS.length;
+    if (e.key === "ArrowRight") showSection(SUPPORT_SECTIONS[(i + 1) % n], true);
+    if (e.key === "ArrowLeft") showSection(SUPPORT_SECTIONS[(i + n - 1) % n], true);
+  };
+});
 
 async function call(path, body) {
   const res = await fetch(`${API}${path}`, body === undefined ? {} : {
@@ -393,6 +467,8 @@ function renderConversations(list) {
   const waiting = conversations.filter(waitingFor).length;
   $("count-waiting").hidden = !waiting;
   $("count-waiting").textContent = waiting;
+  $("tab-count-waiting").hidden = !waiting;
+  $("tab-count-waiting").textContent = waiting;
   const shown = conversations.filter(TABS[tab]);
   const emptyText = {
     waiting: "Nobody is waiting for a reply.",
@@ -481,16 +557,18 @@ function messageHtml(m) {
       <div class="who">${who} · ${esc(m.created_at.slice(11, 16))}</div>
       <div class="body">${linkify(esc(m.content))}</div>
       ${reviewable ? `
-        ${traceHtml(m.trace)}
-        ${m.customer_rating ? `<div class="cust${m.customer_rating === -1 ? " down" : ""}">Customer: ${m.customer_rating === 1 ? "helpful" : "not helpful"}</div>` : ""}
-        <div class="review">
-          ${m.correction ? `<span class="correction-note">Your corrected answer is used as an example.</span>` : ""}
-          ${earlier}
-          <span class="muted">Score</span>
-          ${[1, 2, 3, 4, 5].map(s => `<button class="secondary score${score === s ? " on" : ""}" type="button" data-score="${s}"
-            title="${s}: ${esc(SCORE_HINTS[s])}" aria-pressed="${score === s}">${s}</button>`).join("")}
+        <div class="meta">
+          ${traceHtml(m.trace)}
+          ${m.customer_rating ? `<span class="cust${m.customer_rating === -1 ? " down" : ""}">Customer: ${m.customer_rating === 1 ? "helpful" : "not helpful"}</span>` : ""}
         </div>
-        <div class="rubric-line">${score ? `${score}: ${esc(SCORE_HINTS[score])}` : "5 = correct and complete, 1 = wrong or made up. 3 or lower: write the answer you'd want."}</div>
+        <div class="review" data-state="${score ? "done" : "open"}">
+          ${m.correction ? `<span class="correction-note">Corrected answer used as an example</span>` : ""}
+          ${earlier}
+          <button class="score-chip" type="button" title="${score ? `${score}: ${esc(SCORE_HINTS[score])}. Click to change.` : ""}">Score ${score || ""} · change</button>
+          <span class="score-set"><span class="muted">Score</span>
+            ${[1, 2, 3, 4, 5].map(s => `<button class="secondary score${score === s ? " on" : ""}" type="button" data-score="${s}"
+              title="${s}: ${esc(SCORE_HINTS[s])}" aria-pressed="${score === s}">${s}</button>`).join("")}</span>
+        </div>
         <textarea placeholder="Write the answer you'd want instead. The assistant will follow it as an example."
           ${showFix ? "" : "hidden"}>${esc(m.correction || "")}</textarea>
         <div class="button-row" ${showFix ? "" : "hidden"}><button class="primary" type="button" data-save>Save corrected answer</button></div>` : ""}
@@ -595,18 +673,24 @@ function wireQuickReplies() {
 
 function wireReviews(id) {
   $("conversation").querySelectorAll(".bubble.assistant").forEach(el => {
-    const box = el.querySelector("textarea"), save = el.querySelector("[data-save]");
-    if (!box || !save) return;
-    el.querySelectorAll("button[data-score]").forEach(b => b.onclick = async () => {
+    const box = el.querySelector("textarea"), save = el.querySelector("[data-save]"), row = el.querySelector(".review");
+    if (!box || !save || !row) return;
+    const chip = row.querySelector(".score-chip");
+    chip.onclick = () => { row.dataset.state = "open"; row.querySelector("button[data-score]").focus(); };
+    row.querySelectorAll("button[data-score]").forEach(b => b.onclick = async () => {
       const score = Number(b.dataset.score);
       if (score <= 3) { box.hidden = false; save.parentElement.hidden = false; box.focus(); }
       if (!(await review(el.dataset.id, score, box.value))) return;
       el.dataset.score = score;
-      el.querySelectorAll("button[data-score]").forEach(x => {
+      row.querySelectorAll("button[data-score]").forEach(x => {
         x.classList.toggle("on", x === b);
         x.setAttribute("aria-pressed", String(x === b));
       });
-      el.querySelector(".rubric-line").textContent = `${score}: ${SCORE_HINTS[score]}`;
+      chip.textContent = `Score ${score} · change`;
+      chip.title = `${score}: ${SCORE_HINTS[score]}. Click to change.`;
+      row.dataset.state = "done";
+      note(score <= 3 ? `Scored ${score}. Write the answer you'd want under it: the assistant will follow it.`
+                      : `Scored ${score}: ${SCORE_HINTS[score]}.`, "ok");
     });
     save.onclick = async () => {
       // A corrected answer means the original needed work: keep a low score, or 3 if none was given.
@@ -725,6 +809,9 @@ $("s-save").onclick = async () => {
     note("Saved. New chats use these settings.", "ok");
   } catch (e) { note(e.message, "error"); }
 };
+
+showSection(new URLSearchParams(location.search).get("c") ? "inbox" : location.hash.slice(1));
+$("rubric").innerHTML = [5, 4, 3, 2, 1].map(s => `<dt>${s}</dt><dd>${esc(SCORE_HINTS[s])}</dd>`).join("");
 
 (async () => {
   try {
