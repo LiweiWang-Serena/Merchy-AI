@@ -5,6 +5,7 @@ blocks (text, tool_use) the real Messages API returns.
 """
 
 import json
+import logging
 import sys
 from contextlib import contextmanager
 from pathlib import Path
@@ -15,6 +16,7 @@ import checkout
 import db
 import demo_catalog
 import support_agent
+import tracing
 from tests.test_new_item import expect_error
 from tests.test_store_import import temp_database, admin_client
 
@@ -47,6 +49,7 @@ def claude(fake):
     original = support_agent.CLIENT_FACTORY
     support_agent.CLIENT_FACTORY = lambda: fake
     support_agent._recent_by_ip.clear()
+    support_agent.reset_breakers()
     try:
         yield fake
     finally:
@@ -58,6 +61,7 @@ def offline():
     original = support_agent.CLIENT_FACTORY
     support_agent.CLIENT_FACTORY = lambda: None
     support_agent._recent_by_ip.clear()
+    support_agent.reset_breakers()
     try:
         yield
     finally:
@@ -437,9 +441,9 @@ def test_which_ai_answers_depends_on_the_keys():
     from tests.test_marketplace import env
     cases = [
         ({"ANTHROPIC_API_KEY": "a", "GEMINI_API_KEY": None, "SUPPORT_PROVIDER": None}, "claude", support_agent.DEFAULT_MODEL),
-        ({"ANTHROPIC_API_KEY": None, "GEMINI_API_KEY": "g", "SUPPORT_PROVIDER": None}, "gemini", "gemini-2.5-flash"),
+        ({"ANTHROPIC_API_KEY": None, "GEMINI_API_KEY": "g", "SUPPORT_PROVIDER": None}, "gemini", support_agent.DEFAULT_GEMINI_MODEL),
         ({"ANTHROPIC_API_KEY": "a", "GEMINI_API_KEY": "g", "SUPPORT_PROVIDER": None}, "claude", support_agent.DEFAULT_MODEL),
-        ({"ANTHROPIC_API_KEY": "a", "GEMINI_API_KEY": "g", "SUPPORT_PROVIDER": "gemini"}, "gemini", "gemini-2.5-flash"),
+        ({"ANTHROPIC_API_KEY": "a", "GEMINI_API_KEY": "g", "SUPPORT_PROVIDER": "gemini"}, "gemini", support_agent.DEFAULT_GEMINI_MODEL),
         ({"ANTHROPIC_API_KEY": None, "GEMINI_API_KEY": None, "SUPPORT_PROVIDER": None}, None, support_agent.DEFAULT_MODEL),
     ]
     for settings, expected, model_name in cases:
@@ -456,3 +460,245 @@ def test_a_failing_gemini_call_gives_the_friendly_answer():
             raise RuntimeError("quota exceeded")
     with temp_database(), claude(Broken()):
         assert support_agent.chat(None, "Hi")["reply"] == support_agent.TROUBLE_REPLY
+
+
+# ---- Tracing, ratings and backups ----
+
+def with_usage(reply, input_tokens, output_tokens):
+    reply.usage = SimpleNamespace(input_tokens=input_tokens, output_tokens=output_tokens)
+    return reply
+
+
+def saved_traces():
+    conn = db.get_connection()
+    try:
+        return [dict(r) for r in conn.execute("SELECT * FROM support_traces ORDER BY id")]
+    finally:
+        conn.close()
+
+
+class Flaky:
+    """A Claude client that plays scripted steps in order: a response to return or an exception to raise."""
+    def __init__(self, *steps):
+        self.steps, self.calls = list(steps), 0
+        self.messages = SimpleNamespace(create=self._create)
+
+    def _create(self, **request):
+        self.calls += 1
+        step = self.steps.pop(0)
+        if isinstance(step, Exception):
+            raise step
+        return step
+
+
+class HttpError(Exception):
+    def __init__(self, status_code):
+        super().__init__(f"HTTP {status_code}")
+        self.status_code = status_code
+
+
+@contextmanager
+def backups(*candidates):
+    original = support_agent.FALLBACK_FACTORY
+    support_agent.FALLBACK_FACTORY = lambda: list(candidates)
+    try:
+        yield
+    finally:
+        support_agent.FALLBACK_FACTORY = original
+
+
+@contextmanager
+def no_retry_delay():
+    original = support_agent.RETRY_DELAY_SECONDS
+    support_agent.RETRY_DELAY_SECONDS = 0
+    try:
+        yield
+    finally:
+        support_agent.RETRY_DELAY_SECONDS = original
+
+
+def test_each_ai_reply_is_traced_with_model_tokens_tools_and_timing():
+    with temp_database():
+        fake = FakeClaude(
+            with_usage(response("tool_use", tool_use("t1", "check_order", {"order_number": 999, "email": "buyer@example.com"})), 900, 40),
+            with_usage(response("end_turn", text("I couldn't find that order.")), 1200, 60))
+        with claude(fake):
+            result = support_agent.chat(None, "Where is order 999? buyer@example.com")
+        [trace] = saved_traces()
+    assert trace["message_id"] == result["message_id"] and trace["kind"] == "chat"
+    assert trace["status"] == "ok" and trace["llm_calls"] == 2 and trace["handoff"] == 0
+    assert (trace["input_tokens"], trace["output_tokens"]) == (2100, 100)
+    assert trace["model"] == support_agent.DEFAULT_MODEL and trace["prompt_version"] == support_agent.PROMPT_VERSION
+    assert len(trace["prompt_hash"]) == 12 and trace["latency_ms"] >= 0
+    [tool] = json.loads(trace["tools_json"])
+    assert tool["name"] == "check_order" and tool["ok"] is True and tool["result"] == {"found": False}
+    assert tool["args"] == {"order_number": 999, "email": "b***@example.com"}     # emails are masked
+
+
+def test_a_failing_ai_call_is_logged_and_traced_instead_of_swallowed():
+    records = []
+    handler = logging.Handler()
+    handler.emit = records.append
+    support_logger = logging.getLogger("merchy.support")
+    support_logger.addHandler(handler)
+    try:
+        with temp_database(), claude(Flaky(RuntimeError("model retired"))):
+            result = support_agent.chat(None, "Hello?")
+            [trace] = saved_traces()
+    finally:
+        support_logger.removeHandler(handler)
+    assert result["reply"] == support_agent.TROUBLE_REPLY
+    assert trace["status"] == "failed" and "model retired" in trace["error"]
+    [attempt] = json.loads(trace["attempts_json"])
+    assert attempt["ok"] is False and attempt["error"].startswith("RuntimeError")
+    assert any("model retired" in r.getMessage() for r in records)
+
+
+def test_a_backup_model_answers_when_the_main_one_fails():
+    backup = FakeClaude(response("end_turn", text("Backup here, happy to help!")))
+    with temp_database(), claude(Flaky(HttpError(404))), backups(("backup:spare", lambda: backup, "spare-model")):
+        result = support_agent.chat(None, "Do you ship to Canada?")
+        [trace] = saved_traces()
+    assert result["reply"] == "Backup here, happy to help!" and result["mode"] == "ai"
+    assert backup.calls[0]["model"] == "spare-model"
+    assert trace["status"] == "fallback" and trace["served_by"] == "backup:spare" and trace["model"] == "spare-model"
+    first, second = json.loads(trace["attempts_json"])
+    assert first["ok"] is False and "404" in first["error"] and second["ok"] is True
+
+
+def test_a_temporary_error_is_retried_once_before_moving_on():
+    flaky = Flaky(HttpError(503), response("end_turn", text("Back again!")))
+    with temp_database(), no_retry_delay(), claude(flaky):
+        result = support_agent.chat(None, "Hi")
+        [trace] = saved_traces()
+    assert result["reply"] == "Back again!" and flaky.calls == 2 and trace["status"] == "ok"
+    first, second = json.loads(trace["attempts_json"])
+    assert (first["ok"], second["ok"], second["retry"]) == (False, True, True)
+
+
+def test_when_every_model_fails_a_matching_store_article_still_answers():
+    with temp_database(), claude(Flaky(RuntimeError("down"))):
+        result = support_agent.chat(None, "What is your return policy for unused parts?")
+    assert result["reply"].startswith(support_agent.FALLBACK_ARTICLE_INTRO) and "30 days" in result["reply"]
+
+
+def test_a_model_that_keeps_failing_is_skipped_for_a_while():
+    rounds = support_agent.BREAKER_THRESHOLD + 1
+    broken = Flaky(*[RuntimeError("down") for _ in range(rounds)])
+    backup = FakeClaude(*[response("end_turn", text("Backup reply")) for _ in range(rounds)])
+    with temp_database(), claude(broken), backups(("backup:spare", lambda: backup, "spare-model")):
+        for _ in range(rounds):
+            support_agent.chat(None, "Hi")
+        last = saved_traces()[-1]
+    assert broken.calls == support_agent.BREAKER_THRESHOLD      # the last chat didn't call it at all
+    skipped = json.loads(last["attempts_json"])[0]
+    assert skipped["ok"] is False and skipped["error"].startswith("skipped") and last["status"] == "fallback"
+
+
+def test_a_backup_does_not_repeat_an_action_the_failed_model_already_took():
+    first_model = Flaky(response("tool_use", tool_use("t1", "request_human", {"summary": "Wants a person."})),
+                        RuntimeError("stream broke"))
+    backup = FakeClaude(response("tool_use", tool_use("b1", "request_human", {"summary": "Wants a person."})),
+                        response("end_turn", text("I've asked a person on our team to help.")))
+    with temp_database(), slack_recorder() as slack, claude(first_model), \
+            backups(("backup:spare", lambda: backup, "spare-model")):
+        result = support_agent.chat(None, "Can I talk to a person?")
+        [trace] = saved_traces()
+    assert result["needs_human"] is True and len(slack) == 1 and trace["handoff"] == 1
+    tools = json.loads(trace["tools_json"])
+    assert [t["name"] for t in tools] == ["request_human", "request_human"] and tools[1]["reused"] is True
+
+
+def test_customers_rate_ai_answers_and_the_admin_sees_the_numbers():
+    import app as app_module
+    with temp_database(), offline():
+        public = app_module.app.test_client()
+        chat = public.post("/api/support/chat", json={"message": "How long does shipping take?"}).get_json()
+
+        def rate(conversation_id, message_id, rating):
+            return public.post("/api/support/feedback", json={
+                "conversation_id": conversation_id, "message_id": message_id, "rating": rating}).status_code
+
+        assert rate(chat["conversation_id"], chat["message_id"], 1) == 200
+        assert rate("conv_someone_else", chat["message_id"], -1) == 400
+        assert rate(chat["conversation_id"], chat["customer_message_id"], 1) == 400   # only AI answers
+        assert rate(chat["conversation_id"], chat["message_id"], 5) == 400
+        assert public.get("/api/support/metrics").status_code == 401
+        admin = admin_client()
+        metrics = admin.get("/api/support/metrics?days=7").get_json()
+        convo = admin.get(f"/api/support/conversations/{chat['conversation_id']}").get_json()
+    assert metrics["replies"] == 1 and metrics["customer_feedback"] == {"up": 1, "down": 0, "positive_rate": 1.0}
+    reply = convo["messages"][1]
+    assert reply["customer_rating"] == 1 and reply["trace"]["status"] == "offline"
+
+
+def test_staff_score_answers_from_1_to_5_and_low_scores_keep_a_correction():
+    with temp_database(), offline():
+        first = support_agent.chat(None, "Do you ship to Canada?")
+        support_agent.review_message(first["message_id"], score=2, correction="Not yet, sorry! US only for now.")
+        low = dict(db.get_connection().execute("SELECT rating, review_score, correction FROM support_messages "
+                                               "WHERE id = ?", (first["message_id"],)).fetchone())
+        expect_error(support_agent.review_message, first["message_id"], None, None, 6, contains="1 to 5")
+        support_agent.review_message(first["message_id"], score=5)
+        high = dict(db.get_connection().execute("SELECT rating, review_score FROM support_messages WHERE id = ?",
+                                                (first["message_id"],)).fetchone())
+    assert low == {"rating": -1, "review_score": 2, "correction": "Not yet, sorry! US only for now."}
+    assert high == {"rating": 1, "review_score": 5}
+
+
+def test_metrics_count_errors_latency_tokens_feedback_and_scores():
+    with temp_database():
+        with claude(FakeClaude(with_usage(response("end_turn", text("Hello!")), 500, 20))):
+            ok = support_agent.chat(None, "Hi")
+        with claude(Flaky(RuntimeError("down"))):
+            support_agent.chat(None, "Hello?")
+        support_agent.review_message(ok["message_id"], score=4)
+        support_agent.customer_feedback(ok["conversation_id"], ok["message_id"], -1)
+        m = tracing.metrics(days=7)
+    assert m["replies"] == 2 and m["error_rate"] == 0.5 and m["fallback_rate"] == 0
+    assert m["tokens"]["input"] == 500 and m["latency_ms"]["p95"] is not None
+    assert m["review"] == {"count": 1, "average": 4.0} and m["customer_feedback"]["down"] == 1
+    assert [row["model"] for row in m["by_model"]] == [support_agent.DEFAULT_MODEL]
+
+
+def test_an_openai_compatible_service_runs_the_same_tools():
+    sent = []
+    replies = [
+        {"choices": [{"message": {"content": None, "tool_calls": [{"id": "c1", "type": "function", "function": {
+            "name": "check_order", "arguments": json.dumps({"order_number": 999, "email": "a@b.com"})}}]}}],
+         "usage": {"prompt_tokens": 300, "completion_tokens": 15}},
+        {"choices": [{"message": {"content": "I couldn't find that order."}}],
+         "usage": {"prompt_tokens": 350, "completion_tokens": 12}},
+    ]
+
+    def post(url, json=None, headers=None, timeout=None):
+        sent.append({"url": url, "body": json, "headers": headers})
+        data = replies.pop(0)
+        return SimpleNamespace(status_code=200, text="", json=lambda: data)
+
+    adapter = support_agent.OpenAICompatAdapter("https://api.deepseek.com/", "sk-test", "deepseek-chat", post=post)
+    with temp_database(), claude(adapter):
+        result = support_agent.chat(None, "Where is order 999? a@b.com")
+        [trace] = saved_traces()
+    first, second = sent
+    assert result["reply"] == "I couldn't find that order."
+    assert first["url"] == "https://api.deepseek.com/chat/completions"
+    assert first["headers"]["Authorization"] == "Bearer sk-test" and first["body"]["model"] == "deepseek-chat"
+    assert first["body"]["messages"][0]["role"] == "system"
+    assert [t["function"]["name"] for t in first["body"]["tools"]] == [t["name"] for t in support_agent.TOOLS]
+    tool_reply = second["body"]["messages"][-1]
+    assert tool_reply["role"] == "tool" and tool_reply["tool_call_id"] == "c1"
+    assert json.loads(tool_reply["content"])["found"] is False
+    assert (trace["input_tokens"], trace["output_tokens"]) == (650, 27) and trace["model"] == "deepseek-chat"
+
+
+def test_backups_come_from_the_settings_in_order():
+    from tests.test_marketplace import env
+    with env(GEMINI_API_KEY="g", ANTHROPIC_API_KEY=None, SUPPORT_PROVIDER=None, SUPPORT_MODEL=None,
+             SUPPORT_FALLBACK_MODEL="gemini-backup", DEEPSEEK_API_KEY="d", DEEPSEEK_MODEL=None,
+             DEEPSEEK_BASE_URL=None, LOCAL_LLM_BASE_URL="http://llm:8080/v1", LOCAL_LLM_MODEL="qwen-3b"):
+        found = support_agent.default_fallbacks()
+        deepseek, local = found[1][1](), found[2][1]()
+    assert [label for label, _, _ in found] == ["gemini:gemini-backup", "deepseek:deepseek-chat", "local:qwen-3b"]
+    assert (deepseek.base_url, deepseek.model) == ("https://api.deepseek.com", "deepseek-chat")
+    assert (local.base_url, local.model, local.timeout) == ("http://llm:8080/v1", "qwen-3b", 180)

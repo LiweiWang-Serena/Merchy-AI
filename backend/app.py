@@ -29,6 +29,7 @@ import db
 import ebay_account
 import notifications
 import support_agent
+import tracing
 from content_generator import draft_listing_copy
 
 # One server for the whole website: pages, their CSS/JS (under /static)
@@ -261,7 +262,26 @@ def api_support_conversation(conversation_id):
 @app.route("/api/support/messages/<int:message_id>/review", methods=["POST"])
 def api_support_review(message_id):
     body = request.get_json(silent=True) or {}
-    return _support_errors(lambda: support_agent.review_message(message_id, body.get("rating"), body.get("correction")))
+    return _support_errors(lambda: support_agent.review_message(message_id, body.get("rating"), body.get("correction"),
+                                                                body.get("score")))
+
+
+@app.route("/api/support/feedback", methods=["POST"])
+def api_support_feedback():
+    """Public: the customer's thumbs up or down on one of the assistant's answers in their chat."""
+    body = request.get_json(silent=True) or {}
+    return _support_errors(lambda: support_agent.customer_feedback(
+        body.get("conversation_id"), body.get("message_id"), body.get("rating")))
+
+
+@app.route("/api/support/metrics", methods=["GET"])
+def api_support_metrics():
+    """Admin: how the assistant is doing: replies, errors, backups, latency, tokens and ratings."""
+    try:
+        days = int(request.args.get("days", 7))
+    except ValueError:
+        days = 7
+    return jsonify(tracing.metrics(days=max(1, min(days, 90))))
 
 
 @app.route("/api/overview", methods=["GET"])

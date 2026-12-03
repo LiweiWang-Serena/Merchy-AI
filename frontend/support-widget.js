@@ -4,6 +4,8 @@
 // customer from page to page. Replies are shown as plain text (never as
 // HTML); product links in them become real links. When a person on the
 // team takes over, the window checks for their replies every few seconds.
+// Under each AI answer the customer can say whether it helped (thumbs up
+// or down); clicking the same thumb again takes the rating back.
 
 (function () {
   const STORE_KEY = "support_chat";
@@ -47,6 +49,12 @@
     .sw-row button:disabled { opacity: .45; cursor: default; }
     .sw-human { background: none; border: 0; padding: 0; margin-top: 8px; color: #5c5c5c; font: 12.5px 'Inter', sans-serif;
       text-decoration: underline; cursor: pointer; }
+    .sw-fb { align-self: flex-start; display: flex; gap: 6px; margin-top: -4px; }
+    .sw-fb button { display: grid; place-items: center; background: none; border: 1px solid #dddddb; border-radius: 12px;
+      padding: 3px 9px; color: #5c5c5c; cursor: pointer; }
+    .sw-fb button:hover { border-color: #000; color: #000; }
+    .sw-fb button.on { background: #000; color: #fff; border-color: #000; }
+    .sw-fb svg { width: 14px; height: 14px; }
   `;
   document.head.appendChild(style);
 
@@ -122,9 +130,54 @@
   }
   const staffLabel = name => `${name || "Our team"}, from our team`;
 
+  const ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" ' +
+               'stroke-linejoin="round" aria-hidden="true">';
+  const THUMBS = [
+    [1, "Helpful", ICON + '<path d="M7 10v12"/><path d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2a3.13 3.13 0 0 1 3 3.88Z"/></svg>'],
+    [-1, "Not helpful", ICON + '<path d="M17 14V2"/><path d="M9 18.12 10 14H4.17a2 2 0 0 1-1.92-2.56l2.33-8A2 2 0 0 1 6.5 2H20a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-2.76a2 2 0 0 0-1.79 1.11L12 22a3.13 3.13 0 0 1-3-3.88Z"/></svg>'],
+  ];
+
+  // Thumbs under an AI answer. The rating is kept with the message, so it survives page changes.
+  function addFeedback(m) {
+    const row = document.createElement("div");
+    row.className = "sw-fb";
+    const paint = () => row.querySelectorAll("button").forEach(b => {
+      const on = m.feedback === Number(b.dataset.rating);
+      b.classList.toggle("on", on);
+      b.setAttribute("aria-pressed", String(on));
+    });
+    for (const [rating, label, icon] of THUMBS) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.dataset.rating = rating;
+      b.title = label;
+      b.setAttribute("aria-label", label);
+      b.innerHTML = icon;                    // a fixed icon, never text from a message
+      b.onclick = async () => {
+        const next = m.feedback === rating ? null : rating;
+        try {
+          const res = await fetch("/api/support/feedback", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ conversation_id: saved.id, message_id: m.id, rating: next }),
+          });
+          if (!res.ok) return;
+          m.feedback = next;
+          persist();
+          paint();
+        } catch { /* not saved; the customer can click again */ }
+      };
+      row.appendChild(b);
+    }
+    paint();
+    log.appendChild(row);
+    log.scrollTop = log.scrollHeight;
+  }
+
   function show(m) {
     if (m.role === "staff") bubble("staff", m.text, staffLabel(m.staff_name));
     else bubble(m.role, m.text);
+    if (m.role === "assistant" && m.id) addFeedback(m);    // AI answers only, not the greeting
   }
 
   function remember(m) {
@@ -163,8 +216,9 @@
         const data = await res.json();
         let news = false;
         for (const m of data.messages) {
-          if (m.role !== "customer") { show(m); news = news || m.role === "staff"; }
-          remember({ id: m.id, role: m.role, text: m.text, staff_name: m.staff_name });
+          const msg = { id: m.id, role: m.role, text: m.text, staff_name: m.staff_name };
+          remember(msg);
+          if (m.role !== "customer") { show(msg); news = news || m.role === "staff"; }
         }
         saved.waiting = data.needs_human;
         persist();
@@ -197,8 +251,9 @@
       saved.id = data.conversation_id;
       remember({ id: data.customer_message_id, role: "customer", text });
       if (data.reply) {
-        bubble("assistant", data.reply);
-        remember({ id: data.message_id, role: "assistant", text: data.reply });
+        const reply = { id: data.message_id, role: "assistant", text: data.reply };
+        remember(reply);
+        show(reply);
       }
       // Tell the customer once that a person will reply here.
       if (data.notice && !saved.waiting) {

@@ -140,6 +140,22 @@
   .settings textarea { min-height: 70px; }
   .settings label, .editor label { font-size: 13px; color: var(--dim); }
 
+  /* How the assistant is doing, and each answer's trace and scores */
+  .metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; max-width: 1100px; margin-top: 10px; }
+  .metric { border: 1px solid var(--blue-line); border-radius: 6px; padding: 8px 12px; background: #fff; }
+  .metric .v { font: 600 18px var(--sans); color: var(--ink); }
+  .metric .k { font-size: 12px; color: var(--dim); }
+  .metric.bad { border-color: rgba(179,38,30,.35); }
+  .metric.bad .v { color: var(--alert); }
+  .review .score { min-width: 30px; }
+  .rubric-line { font-size: 12px; color: var(--dim); text-align: right; margin-top: 4px; }
+  .trace { margin-top: 6px; font-size: 12px; color: var(--dim); text-align: right; }
+  .trace .bad { color: var(--alert); }
+  .trace summary { cursor: pointer; }
+  .trace ul { margin: 4px 0 0; padding: 0; list-style: none; overflow-wrap: anywhere; }
+  .cust { font-size: 12px; text-align: right; margin-top: 4px; color: var(--in); }
+  .cust.down { color: var(--alert); }
+
 </style>
 </head>
 <body>
@@ -157,6 +173,12 @@
 <main>
   <div class="msg" id="msg" aria-live="polite"></div>
   <div class="status-line" id="status"></div>
+
+  <section>
+    <h2>How the assistant is doing <span class="muted">(last 7 days)</span></h2>
+    <div class="metrics" id="metrics"><p class="hint">Loading…</p></div>
+    <p class="hint">From the trace of each AI reply, the customers' thumbs in the chat and your scores below.</p>
+  </section>
 
   <section>
     <h2>Conversations</h2>
@@ -255,6 +277,57 @@ function renderStatus(d) {
     + `<br>${on.length ? `When a customer asks for a person, you're told by ${on.join(" and ")}.`
                       : `When a customer asks for a person, the conversation is flagged here. To be told by Slack or
                          email as well, set <code>SLACK_WEBHOOK_URL</code> or the <code>SMTP_</code> settings in <code>backend/.env</code>.`}`;
+}
+
+// The scores for the AI's answers (the same rubric as REVIEW_SCORES in support_agent.py)
+const SCORE_HINTS = {
+  5: "Correct and complete, right tone: nothing to change",
+  4: "Correct, but the wording could be better or a minor detail is missing",
+  3: "Partly right: misses something the customer needs",
+  2: "Misleading, or skipped a lookup or handoff it should have made",
+  1: "Wrong, made up, or against the store's policies",
+};
+const share = v => v === null || v === undefined ? "—" : Math.round(v * 100) + "%";
+const seconds = ms => ms === null || ms === undefined ? "—" : (ms / 1000).toFixed(1) + " s";
+
+function renderMetrics(m) {
+  const fb = m.customer_feedback, rv = m.review, rated = fb.up + fb.down;
+  const cards = [
+    ["AI replies", num(m.replies)],
+    ["Failed (every model)", share(m.error_rate), m.error_rate > 0.05],
+    ["Answered by a backup", share(m.fallback_rate), m.fallback_rate > 0.2],
+    ["Reply time: typical / slowest 5%", `${seconds(m.latency_ms.p50)} / ${seconds(m.latency_ms.p95)}`],
+    ["Tokens per reply", num(m.tokens.per_reply)],
+    ["Customers who found it helpful", rated ? `${share(fb.positive_rate)} of ${num(rated)}` : "No ratings yet",
+     rated > 0 && fb.positive_rate < 0.7],
+    ["Your average score (1 to 5)", rv.count ? `${rv.average.toFixed(1)} from ${num(rv.count)}` : "Not scored yet",
+     rv.count > 0 && rv.average < 3.5],
+    ["Handed to a person", share(m.handoff_rate)],
+  ];
+  $("metrics").innerHTML = cards.map(([k, v, bad]) =>
+    `<div class="metric${bad ? " bad" : ""}"><div class="v">${esc(v)}</div><div class="k">${esc(k)}</div></div>`).join("");
+}
+
+async function loadMetrics() {
+  try { renderMetrics(await call("/support/metrics?days=7")); } catch { /* keep the last numbers */ }
+}
+
+// One line under an AI answer: model, time, tokens, tools, and what went wrong if anything did.
+function traceHtml(t) {
+  if (!t) return "";
+  const parts = [];
+  if (t.status !== "offline" && t.model) parts.push(esc(t.model));
+  if (t.latency_ms !== null && t.latency_ms !== undefined) parts.push(seconds(t.latency_ms));
+  if (t.input_tokens || t.output_tokens) parts.push(`${num(t.input_tokens)} in / ${num(t.output_tokens)} out tokens`);
+  if (t.tools.length) parts.push("tools: " + t.tools.map(x =>
+    esc(x.name) + (x.ok ? "" : " (failed)") + (x.reused ? " (not repeated)" : "")).join(", "));
+  const status = { fallback: "answered by a backup", failed: "every AI model failed", offline: "offline mode" }[t.status];
+  if (status) parts.push(t.status === "offline" ? status : `<span class="bad">${status}</span>`);
+  const title = t.prompt_version ? ` title="Prompt ${esc(t.prompt_version)} (${esc(t.prompt_hash || "")})"` : "";
+  const failures = t.attempts.filter(a => !a.ok);
+  if (!failures.length) return `<div class="trace"${title}>${parts.join(" · ")}</div>`;
+  return `<details class="trace"${title}><summary>${parts.join(" · ")}</summary>
+    <ul>${failures.map(a => `<li>${esc(a.model)}: ${esc(a.error || "failed")}</li>`).join("")}</ul></details>`;
 }
 
 let conversations = [];
@@ -372,19 +445,27 @@ function messageHtml(m) {
   const who = m.staff_name ? `${esc(m.staff_name)} (you, from the team)` : m.role === "customer" ? "Customer" : "AI assistant";
   const cls = m.staff_name ? "staff" : m.role;
   const reviewable = m.role === "assistant" && !m.staff_name;
+  const score = m.review_score || null;
+  const showFix = Boolean(m.correction) || (score !== null && score <= 3);
+  const earlier = score === null && m.rating ? `<span class="correction-note">Earlier review: ${m.rating === 1 ? "good answer" : "needs work"}</span>` : "";
   return `
-    <div class="bubble ${cls}" data-id="${m.id}">
+    <div class="bubble ${cls}" data-id="${m.id}" data-score="${score || ""}">
       <div class="who">${who} · ${esc(m.created_at.slice(11, 16))}</div>
       <div class="body">${linkify(esc(m.content))}</div>
       ${reviewable ? `
+        ${traceHtml(m.trace)}
+        ${m.customer_rating ? `<div class="cust${m.customer_rating === -1 ? " down" : ""}">Customer: ${m.customer_rating === 1 ? "helpful" : "not helpful"}</div>` : ""}
         <div class="review">
           ${m.correction ? `<span class="correction-note">Your corrected answer is used as an example.</span>` : ""}
-          <button class="secondary${m.rating === 1 ? " on" : ""}" type="button" data-rate="1">Good answer</button>
-          <button class="secondary${m.rating === -1 ? " on" : ""}" type="button" data-rate="-1">Needs work</button>
+          ${earlier}
+          <span class="muted">Score</span>
+          ${[1, 2, 3, 4, 5].map(s => `<button class="secondary score${score === s ? " on" : ""}" type="button" data-score="${s}"
+            title="${s}: ${esc(SCORE_HINTS[s])}" aria-pressed="${score === s}">${s}</button>`).join("")}
         </div>
+        <div class="rubric-line">${score ? `${score}: ${esc(SCORE_HINTS[score])}` : "5 = correct and complete, 1 = wrong or made up. 3 or lower: write the answer you'd want."}</div>
         <textarea placeholder="Write the answer you'd want instead. The assistant will follow it as an example."
-          ${m.correction ? "" : "hidden"}>${esc(m.correction || "")}</textarea>
-        <div class="button-row" ${m.correction ? "" : "hidden"}><button class="primary" type="button" data-save>Save corrected answer</button></div>` : ""}
+          ${showFix ? "" : "hidden"}>${esc(m.correction || "")}</textarea>
+        <div class="button-row" ${showFix ? "" : "hidden"}><button class="primary" type="button" data-save>Save corrected answer</button></div>` : ""}
     </div>`;
 }
 
@@ -488,14 +569,20 @@ function wireReviews(id) {
   $("conversation").querySelectorAll(".bubble.assistant").forEach(el => {
     const box = el.querySelector("textarea"), save = el.querySelector("[data-save]");
     if (!box || !save) return;
-    el.querySelectorAll("[data-rate]").forEach(b => b.onclick = async () => {
-      const rating = Number(b.dataset.rate);
-      if (rating === -1) { box.hidden = false; save.parentElement.hidden = false; box.focus(); }
-      await review(el.dataset.id, rating, box.value);
-      el.querySelectorAll("[data-rate]").forEach(x => x.classList.toggle("on", x === b));
+    el.querySelectorAll("button[data-score]").forEach(b => b.onclick = async () => {
+      const score = Number(b.dataset.score);
+      if (score <= 3) { box.hidden = false; save.parentElement.hidden = false; box.focus(); }
+      if (!(await review(el.dataset.id, score, box.value))) return;
+      el.dataset.score = score;
+      el.querySelectorAll("button[data-score]").forEach(x => {
+        x.classList.toggle("on", x === b);
+        x.setAttribute("aria-pressed", String(x === b));
+      });
+      el.querySelector(".rubric-line").textContent = `${score}: ${SCORE_HINTS[score]}`;
     });
     save.onclick = async () => {
-      await review(el.dataset.id, -1, box.value);
+      // A corrected answer means the original needed work: keep a low score, or 3 if none was given.
+      if (!(await review(el.dataset.id, Number(el.dataset.score) || 3, box.value))) return;
       note("Saved. The assistant will use this answer as an example from now on.", "ok");
       openConversation(id, true);
     };
@@ -530,9 +617,12 @@ async function refresh() {
   } catch { /* the next refresh will try again */ }
 }
 
-async function review(messageId, rating, correction) {
-  try { await call(`/support/messages/${messageId}/review`, { rating, correction: correction || null }); }
-  catch (e) { note(e.message, "error"); }
+async function review(messageId, score, correction) {
+  try {
+    await call(`/support/messages/${messageId}/review`, { score, correction: correction || null });
+    loadMetrics();
+    return true;
+  } catch (e) { note(e.message, "error"); return false; }
 }
 
 function renderArticles(list) {
@@ -623,6 +713,8 @@ $("s-save").onclick = async () => {
     const linked = new URLSearchParams(location.search).get("c");   // from a notification's link
     if (linked) openConversation(linked);
     setInterval(refresh, 5000);
+    loadMetrics();
+    setInterval(loadMetrics, 30000);
   } catch (e) { note("The Support page didn't load. Check that the server is running, then refresh.", "error"); }
 })();
 </script>

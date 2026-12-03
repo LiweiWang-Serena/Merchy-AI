@@ -31,6 +31,7 @@ PUBLIC_API = {
     ("POST", "/api/admin/login"),
     ("GET", "/api/support/config"),
     ("POST", "/api/support/chat"),
+    ("POST", "/api/support/feedback"),
 }
 PUBLIC_API_PREFIXES = (("GET", "/api/products/"), ("GET", "/api/support/chat/"))
 

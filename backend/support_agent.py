@@ -29,9 +29,17 @@ Gemini (SUPPORT_PROVIDER picks one if both are set). Everything else
 the small adapter that talks to the API differs. With neither key, the
 widget still works in a basic offline mode that answers from the
 knowledge articles by keyword.
+
+Every reply is traced (tracing.py): which model answered, how long it
+took, the tokens and tools it used and any error, shown on the Support
+page. When the main model fails, backups take over in order: one retry
+for a temporary error, then SUPPORT_FALLBACK_MODEL, the other provider
+when its key is set, DeepSeek (DEEPSEEK_API_KEY) and a local model
+server (LOCAL_LLM_BASE_URL), and finally the best-matching store article.
 """
 
 import json
+import logging
 import os
 import re
 import secrets
@@ -44,10 +52,11 @@ import notifications
 from escalation import reports_problem
 import retrieval
 import storefront
+import tracing
 from db import get_connection
 
 DEFAULT_MODEL = "claude-haiku-4-5-20251001"   # fast and low cost; claude-sonnet-5-5 for higher quality
-DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"     # stable; newer Flash models (e.g. gemini-3.8-flash) are short-term releases
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"     # stable; newer Flash models (e.g. gemini-3.8-flash) are short-term releases
 MAX_MESSAGE_CHARS = 1000
 MAX_MESSAGES_PER_CONVERSATION = 40
 MAX_MESSAGES_PER_MINUTE = 12                  # per visitor IP, protects the API bill
@@ -57,6 +66,15 @@ NOTIFY_AGAIN_MINUTES = 10                     # while waiting, remind the team a
 HUMAN_NOTICE = ("A person from our team will reply here. You can keep typing; "
                 "they'll see everything you write.")
 FMT = "%Y-%m-%d %H:%M:%S"
+PROMPT_VERSION = "support-v2"                 # change it whenever build_system_prompt's instructions change
+RETRY_DELAY_SECONDS = 0.5                     # one retry after a temporary error (rate limit, 5xx, timeout)
+TRANSIENT_STATUS = {408, 429, 500, 502, 503, 504}
+BREAKER_THRESHOLD = 3                         # failures in a row before a model is skipped...
+BREAKER_SECONDS = 120                         # ...for this long
+SIDE_EFFECT_TOOLS = {"request_human"}         # run at most once per reply, even when a backup takes over
+DIDNT_CATCH = "Sorry, I didn't catch that. Could you say it another way?"
+FALLBACK_ARTICLE_INTRO = "I'm having trouble with my AI service right now, but here's what our help article says:\n\n"
+logger = logging.getLogger("merchy.support")
 
 DEFAULT_SETTINGS = {
     "assistant_name": "Parts Assistant",
@@ -207,6 +225,8 @@ class GeminiAdapter:
             automatic_function_calling=t.AutomaticFunctionCallingConfig(disable=True))
         for _ in range(MAX_TOOL_ROUNDS):
             response = self.client.models.generate_content(model=self.model, contents=contents, config=config)
+            meta = getattr(response, "usage_metadata", None)
+            tracing.add_usage(getattr(meta, "prompt_token_count", None), getattr(meta, "candidates_token_count", None))
             calls = response.function_calls or []
             if not calls:
                 break
@@ -233,6 +253,207 @@ def _merge_turns(turns):
         else:
             merged.append(dict(turn))
     return merged
+
+
+class ProviderError(Exception):
+    """An AI service answered with an HTTP error."""
+
+    def __init__(self, status_code, detail):
+        super().__init__(f"HTTP {status_code}: {detail}")
+        self.status_code = status_code
+
+
+class OpenAICompatAdapter:
+    """Any service with an OpenAI-style /chat/completions API: DeepSeek, or a local model server such
+    as llama.cpp. Same instructions and tools as Claude and Gemini: the tools are declared as
+    "functions" and their results go back as "tool" messages."""
+
+    def __init__(self, base_url, api_key, model_name, timeout=60, post=None):
+        self.base_url, self.api_key, self.model = base_url.rstrip("/"), api_key, model_name
+        self.timeout, self._post = timeout, post     # post is replaceable in tests
+
+    def respond(self, system, history, message, conversation_id):
+        post = self._post
+        if post is None:
+            import requests
+            post = requests.post
+        messages = [{"role": "system", "content": system}] + [
+            {"role": "user" if turn["role"] == "user" else "assistant", "content": turn["content"]}
+            for turn in _merge_turns(history + [{"role": "user", "content": message}])]
+        tools = [{"type": "function", "function": {"name": tool["name"], "description": tool["description"],
+                                                    "parameters": tool["input_schema"]}} for tool in TOOLS]
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        for _ in range(MAX_TOOL_ROUNDS):
+            res = post(f"{self.base_url}/chat/completions", headers=headers, timeout=self.timeout,
+                       json={"model": self.model, "messages": list(messages), "tools": tools, "max_tokens": 700})
+            if res.status_code >= 400:
+                raise ProviderError(res.status_code, (res.text or "")[:300])
+            data = res.json()
+            usage = data.get("usage") or {}
+            tracing.add_usage(usage.get("prompt_tokens"), usage.get("completion_tokens"))
+            reply = data["choices"][0]["message"]
+            calls = reply.get("tool_calls") or []
+            if not calls:
+                return (reply.get("content") or "").strip()
+            messages.append({"role": "assistant", "content": reply.get("content") or "", "tool_calls": calls})
+            for call in calls:
+                try:
+                    args = json.loads(call["function"].get("arguments") or "{}")
+                except ValueError:
+                    args = {}
+                output = run_tool(call["function"]["name"], args if isinstance(args, dict) else {}, conversation_id)
+                messages.append({"role": "tool", "tool_call_id": call.get("id"), "content": json.dumps(output)})
+        return ""
+
+
+# ---------------------------------------------------------------------------
+# Backups: who answers when the main AI fails
+# ---------------------------------------------------------------------------
+
+def default_fallbacks():
+    """Backup models, tried in order when the main one fails: another model from the same provider
+    (SUPPORT_FALLBACK_MODEL), the other provider if its key is set, DeepSeek (DEEPSEEK_API_KEY) and a
+    local OpenAI-compatible model server (LOCAL_LLM_BASE_URL). Each entry is (label, make_client,
+    model); a client is only built when it's needed."""
+    backups = []
+    primary = provider()
+    keys = {"claude": os.environ.get("ANTHROPIC_API_KEY", "").strip(),
+            "gemini": os.environ.get("GEMINI_API_KEY", "").strip()}
+    backup_model = os.environ.get("SUPPORT_FALLBACK_MODEL", "").strip()
+    if primary and backup_model and backup_model != model():
+        backups.append(_provider_backup(primary, backup_model, keys[primary]))
+    other = {"claude": "gemini", "gemini": "claude"}.get(primary)
+    if other and keys[other]:
+        backups.append(_provider_backup(other, DEFAULT_GEMINI_MODEL if other == "gemini" else DEFAULT_MODEL,
+                                        keys[other]))
+    deepseek_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+    if deepseek_key:
+        name = os.environ.get("DEEPSEEK_MODEL", "").strip() or "deepseek-chat"
+        base = os.environ.get("DEEPSEEK_BASE_URL", "").strip() or "https://api.deepseek.com"
+        backups.append((f"deepseek:{name}",
+                        lambda base=base, key=deepseek_key, name=name: OpenAICompatAdapter(base, key, name), name))
+    local_url = os.environ.get("LOCAL_LLM_BASE_URL", "").strip()
+    if local_url:
+        name = os.environ.get("LOCAL_LLM_MODEL", "").strip() or "local"
+        key = os.environ.get("LOCAL_LLM_API_KEY", "").strip()
+        backups.append((f"local:{name}",      # a model server on a CPU is slow: a longer timeout
+                        lambda base=local_url, key=key, name=name: OpenAICompatAdapter(base, key, name, timeout=180),
+                        name))
+    return backups
+
+
+def _provider_backup(which, model_name, key):
+    if which == "gemini":
+        return f"gemini:{model_name}", lambda: GeminiAdapter.from_key(key, model_name), model_name
+
+    def make_claude():
+        import anthropic
+        return anthropic.Anthropic(api_key=key)
+    return f"claude:{model_name}", make_claude, model_name
+
+
+FALLBACK_FACTORY = default_fallbacks      # replaceable in tests
+_breakers = {}                            # per model label: failures in a row, and until when it's skipped
+
+
+def reset_breakers():
+    _breakers.clear()
+
+
+def _breaker_open(label):
+    state = _breakers.get(label)
+    return bool(state and state["open_until"] > time.monotonic())
+
+
+def _breaker_failed(label):
+    state = _breakers.setdefault(label, {"failures": 0, "open_until": 0.0})
+    state["failures"] += 1
+    if state["failures"] >= BREAKER_THRESHOLD:
+        state["failures"], state["open_until"] = 0, time.monotonic() + BREAKER_SECONDS
+        logger.warning("Support AI %s failed %d times in a row: skipping it for %d seconds",
+                       label, BREAKER_THRESHOLD, BREAKER_SECONDS)
+
+
+def _breaker_ok(label):
+    _breakers.pop(label, None)
+
+
+def _status_code(exc):
+    for name in ("status_code", "code", "status"):
+        value = getattr(exc, name, None)
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+    value = getattr(getattr(exc, "response", None), "status_code", None)
+    return value if isinstance(value, int) else None
+
+
+def _transient(exc):
+    """Worth one retry: rate limits, server errors and timeouts. A retired model (404) or a bad key
+    (401, 403) fails the same way every time, so those move straight on to the next model."""
+    status = _status_code(exc)
+    if status is not None:
+        return status in TRANSIENT_STATUS
+    name = type(exc).__name__.lower()
+    return "timeout" in name or "connection" in name
+
+
+def _describe(exc):
+    return f"{type(exc).__name__}: {str(exc)[:300]}"
+
+
+def _ms(started):
+    return int((time.monotonic() - started) * 1000)
+
+
+def _call_model(client, model_name, system, history, message, conversation_id):
+    if hasattr(client, "respond"):       # an adapter: Gemini or an OpenAI-compatible service
+        return client.respond(system, history, message, conversation_id)
+    return _claude_call(client, model_name, conversation_id, history, message, system)
+
+
+def _answer(client, system, history, message, conversation_id, knowledge=None, article_fallback=True):
+    """The reply from the first model that works: the main one, then the backups. Every attempt is
+    logged and traced. If they all fail: the best-matching store article, or TROUBLE_REPLY."""
+    trace = tracing.current()
+    main_model = getattr(client, "model", None) if hasattr(client, "respond") else model()
+    main_label = f"{provider() or 'custom'}:{main_model}"
+    if trace:
+        trace.provider, trace.model = main_label.split(":", 1)[0], main_model
+    candidates = [(main_label, lambda: client, main_model)] + list(FALLBACK_FACTORY())
+    for index, (label, make, model_name) in enumerate(candidates):
+        if _breaker_open(label):
+            if trace:
+                trace.attempt(label, False, 0, "skipped: it failed several times in a row, resting for a while")
+            continue
+        for attempt in (1, 2):
+            started = time.monotonic()
+            try:
+                reply = _call_model(make(), model_name, system, history, message, conversation_id)
+            except Exception as exc:
+                retry = attempt == 1 and _transient(exc)
+                if retry:
+                    logger.warning("Support AI call failed (%s), retrying: %s", label, _describe(exc))
+                else:
+                    logger.error("Support AI call failed (%s): %s", label, _describe(exc), exc_info=True)
+                if trace:
+                    trace.attempt(label, False, _ms(started), _describe(exc), retry=attempt > 1)
+                if retry:
+                    time.sleep(RETRY_DELAY_SECONDS)
+                    continue
+                _breaker_failed(label)
+                break
+            _breaker_ok(label)
+            if trace:
+                trace.attempt(label, True, _ms(started), retry=attempt > 1)
+                trace.served_by, trace.provider, trace.model = label, label.split(":", 1)[0], model_name
+                trace.status = "ok" if index == 0 else "fallback"
+            return reply or DIDNT_CATCH
+    if trace:
+        trace.status = "failed"
+    best = best_article(message, knowledge or []) if article_fallback else None
+    return FALLBACK_ARTICLE_INTRO + best["content"] if best else TROUBLE_REPLY
 
 
 # ---------------------------------------------------------------------------
@@ -365,6 +586,21 @@ Store articles:
 # ---------------------------------------------------------------------------
 
 def run_tool(name, args, conversation_id):
+    """Runs one tool for the model, traced. An action such as a handoff runs at most once per reply:
+    when a backup model takes over after the main one already acted, it gets the same result back."""
+    started, trace = time.monotonic(), tracing.current()
+    if trace is not None and name in SIDE_EFFECT_TOOLS and name in trace.side_effects:
+        result = trace.side_effects[name]
+        tracing.record_tool(name, args, result, _ms(started), reused=True)
+        return result
+    result = _run_tool(name, args, conversation_id)
+    if trace is not None and name in SIDE_EFFECT_TOOLS and not (isinstance(result, dict) and "error" in result):
+        trace.side_effects[name] = result
+    tracing.record_tool(name, args, result, _ms(started))
+    return result
+
+
+def _run_tool(name, args, conversation_id):
     try:
         if name == "search_products":
             return retrieval.hybrid_products(str(args.get("query", "")), storefront, _product_brief)
@@ -381,6 +617,7 @@ def run_tool(name, args, conversation_id):
         if name == "request_human":
             return _request_human(conversation_id, args.get("email"), args.get("summary"))
     except Exception:
+        logger.error("Support tool %s failed", name, exc_info=True)
         return {"error": "The lookup failed. Apologize briefly and offer to pass this to a person."}
     return {"error": f"Unknown tool {name}"}
 
@@ -513,33 +750,35 @@ def chat(conversation_id, message, context_sku=None):
                 "customer_message_id": customer_message_id, "message_id": None,
                 "needs_human": True, "mode": "waiting"}
 
-    client = CLIENT_FACTORY()
-    if client is None and wants_person(message):
-        # Even without the AI, asking for a person hands the conversation over.
-        _request_human(conversation_id, None, f"Asked for a person: {message[:200]}")
-        reply, mode = OFFLINE_HANDOFF_REPLY, "offline"
-    elif client is None:
-        reply, mode = offline_answer(message, knowledge), "offline"
-    else:
-        examples = similar_examples(message, examples)
-        system = build_system_prompt(settings, knowledge, examples) + _listing_context(context_sku)
-        if hasattr(client, "respond"):       # an adapter, e.g. Gemini
-            reply, mode = _ask_adapter(client, system, history, message, conversation_id), "ai"
-        else:                                # the Claude client
-            reply, mode = _ask_claude(client, conversation_id, history, message, system), "ai"
+    with tracing.recording(conversation_id, "chat") as trace:
+        client = CLIENT_FACTORY()
+        if client is None and wants_person(message):
+            # Even without the AI, asking for a person hands the conversation over.
+            _request_human(conversation_id, None, f"Asked for a person: {message[:200]}")
+            reply, mode = OFFLINE_HANDOFF_REPLY, "offline"
+        elif client is None:
+            reply, mode = offline_answer(message, knowledge), "offline"
+        else:
+            examples = similar_examples(message, examples)
+            system = build_system_prompt(settings, knowledge, examples) + _listing_context(context_sku)
+            trace.set_prompt(PROMPT_VERSION, system)
+            reply, mode = _answer(client, system, history, message, conversation_id, knowledge), "ai"
+        if mode == "offline":
+            trace.status, trace.provider = "offline", "offline"
 
-    # Safety net: the model sometimes explains the policy but forgets to hand off.
-    if mode == "ai" and reports_problem(message) and not _handed_off(conversation_id):
-        _request_human(conversation_id, None, f"Order problem (automatic handoff): {message[:200]}")
+        # Safety net: the model sometimes explains the policy but forgets to hand off.
+        if mode == "ai" and reports_problem(message) and not _handed_off(conversation_id):
+            _request_human(conversation_id, None, f"Order problem (automatic handoff): {message[:200]}")
 
-    conn = get_connection()
-    try:
-        message_id = _save(conn, conversation_id, "assistant", reply)
-        needs_human = conn.execute("SELECT needs_human FROM support_conversations WHERE id = ?",
-                                   (conversation_id,)).fetchone()[0]
-        conn.commit()
-    finally:
-        conn.close()
+        conn = get_connection()
+        try:
+            message_id = _save(conn, conversation_id, "assistant", reply)
+            needs_human = conn.execute("SELECT needs_human FROM support_conversations WHERE id = ?",
+                                       (conversation_id,)).fetchone()[0]
+            conn.commit()
+        finally:
+            conn.close()
+        _store_trace(trace, message_id, bool(needs_human))
     return {"conversation_id": conversation_id, "reply": reply, "message_id": message_id,
             "customer_message_id": customer_message_id, "needs_human": bool(needs_human),
             "notice": HUMAN_NOTICE if needs_human else None, "mode": mode}
@@ -549,31 +788,56 @@ TROUBLE_REPLY = ("Sorry, I'm having trouble answering right now. Please try agai
                  "or ask me to pass your question to a person on the team.")
 
 
-def _ask_adapter(client, system, history, message, conversation_id):
+def _store_trace(trace, message_id, handoff):
+    """Saves a trace in its own transaction, after the reply itself is safely stored."""
     try:
-        return client.respond(system, history, message, conversation_id) or \
-            "Sorry, I didn't catch that. Could you say it another way?"
+        conn = get_connection()
     except Exception:
+        logger.error("Couldn't open the database to save a trace", exc_info=True)
+        return
+    try:
+        tracing.save(conn, trace, message_id, handoff)
+        conn.commit()
+    except Exception:
+        logger.error("Couldn't save a trace", exc_info=True)
+    finally:
+        conn.close()
+
+
+def _ask_adapter(client, system, history, message, conversation_id):
+    """One adapter call without backups (kept for scripts); chat() uses _answer()."""
+    try:
+        return client.respond(system, history, message, conversation_id) or DIDNT_CATCH
+    except Exception:
+        logger.error("Support AI call failed", exc_info=True)
         return TROUBLE_REPLY
 
 
 def _ask_claude(client, conversation_id, history, message, system):
-    messages = history + [{"role": "user", "content": message}]
+    """One Claude call without backups (kept for scripts); chat() uses _answer()."""
     try:
-        for _ in range(MAX_TOOL_ROUNDS):
-            response = client.messages.create(model=model(), max_tokens=700, system=system,
-                                              tools=TOOLS, messages=messages)
-            if response.stop_reason != "tool_use":
-                break
-            messages.append({"role": "assistant", "content": response.content})
-            results = [{"type": "tool_result", "tool_use_id": block.id,
-                        "content": json.dumps(run_tool(block.name, block.input, conversation_id))}
-                       for block in response.content if block.type == "tool_use"]
-            messages.append({"role": "user", "content": results})
-        text = " ".join(b.text for b in response.content if b.type == "text").strip()
-        return text or "Sorry, I didn't catch that. Could you say it another way?"
+        return _claude_call(client, model(), conversation_id, history, message, system) or DIDNT_CATCH
     except Exception:
+        logger.error("Support AI call failed", exc_info=True)
         return TROUBLE_REPLY
+
+
+def _claude_call(client, model_name, conversation_id, history, message, system):
+    """Claude with tools; errors are raised so _answer() can try a backup."""
+    messages = history + [{"role": "user", "content": message}]
+    for _ in range(MAX_TOOL_ROUNDS):
+        response = client.messages.create(model=model_name, max_tokens=700, system=system,
+                                          tools=TOOLS, messages=messages)
+        usage = getattr(response, "usage", None)
+        tracing.add_usage(getattr(usage, "input_tokens", None), getattr(usage, "output_tokens", None))
+        if response.stop_reason != "tool_use":
+            break
+        messages.append({"role": "assistant", "content": response.content})
+        results = [{"type": "tool_result", "tool_use_id": block.id,
+                    "content": json.dumps(run_tool(block.name, block.input, conversation_id))}
+                   for block in response.content if block.type == "tool_use"]
+        messages.append({"role": "user", "content": results})
+    return " ".join(b.text for b in response.content if b.type == "text").strip()
 
 
 OFFLINE_HANDOFF_REPLY = "I've asked a person on our team to help. They'll reply right here in this chat."
@@ -589,8 +853,8 @@ STOPWORDS = {"the", "a", "an", "is", "are", "do", "does", "you", "your", "i", "m
              "and", "or", "in", "on", "it", "can", "how", "what", "when", "will", "with", "we", "us", "be"}
 
 
-def offline_answer(message, knowledge):
-    """Without the AI service: the best-matching article, or an offer of a person."""
+def best_article(message, knowledge):
+    """The store article sharing the most words with the message, or None without a clear match."""
     words = set(re.findall(r"[a-z0-9]+", message.lower())) - STOPWORDS
     best, score = None, 0
     for entry in knowledge:
@@ -598,7 +862,13 @@ def offline_answer(message, knowledge):
         overlap = len(words & text) + 2 * len(words & set(re.findall(r"[a-z0-9]+", entry["title"].lower())))
         if overlap > score:
             best, score = entry, overlap
-    if best and score >= 2:
+    return best if best and score >= 2 else None
+
+
+def offline_answer(message, knowledge):
+    """Without the AI service: the best-matching article, or an offer of a person."""
+    best = best_article(message, knowledge)
+    if best:
         return best["content"]
     return ("I'm the store's AI assistant, but my AI service isn't connected right now, so I can only answer "
             "from our help articles, and I couldn't find one for that. Would you like a person on our team "
@@ -715,14 +985,14 @@ def suggest_reply_with_sources(conversation_id):
         system += ("\nHow the team answered similar questions before. Follow the substance, not the details, "
                    "and never repeat another customer's personal details:\n"
                    + "\n".join(f"- Customer: {p['question'][:300]}\n  Team: {p['answer'][:500]}" for p in past) + "\n")
-    _drafting.add(conversation_id)
-    try:
-        if hasattr(client, "respond"):       # an adapter, e.g. Gemini
-            draft = _ask_adapter(client, system, turns, ask, conversation_id)
-        else:                                # the Claude client
-            draft = _ask_claude(client, conversation_id, turns, ask, system)
-    finally:
-        _drafting.discard(conversation_id)
+    with tracing.recording(conversation_id, "suggest") as trace:
+        trace.set_prompt(PROMPT_VERSION, system)
+        _drafting.add(conversation_id)
+        try:
+            draft = _answer(client, system, turns, ask, conversation_id, article_fallback=False)
+        finally:
+            _drafting.discard(conversation_id)
+    _store_trace(trace, None, False)
     if draft == TROUBLE_REPLY:
         raise ValueError("The AI service didn't answer. Try again in a moment.")
     return {"suggestion": draft,
@@ -762,8 +1032,12 @@ def get_conversation(conversation_id):
             raise ValueError("That conversation doesn't exist.")
         messages = [dict(r) for r in conn.execute(
             "SELECT * FROM support_messages WHERE conversation_id = ? ORDER BY id", (conversation_id,))]
+        traces = tracing.for_conversation(conn, conversation_id)
     finally:
         conn.close()
+    for m in messages:
+        if m["id"] in traces:
+            m["trace"] = traces[m["id"]]
     return {**dict(convo), "messages": messages}
 
 
@@ -828,21 +1102,66 @@ def resolve(conversation_id):
     return get_conversation(conversation_id)
 
 
-def review_message(message_id, rating=None, correction=None):
+REVIEW_SCORES = {
+    5: "Correct and complete, right tone: nothing to change",
+    4: "Correct, but the wording could be better or a minor detail is missing",
+    3: "Partly right: misses something the customer needs",
+    2: "Misleading, or skipped a lookup or handoff it should have made",
+    1: "Wrong, made up, or against the store's policies",
+}
+
+
+def review_message(message_id, rating=None, correction=None, score=None):
+    """The team's review of an AI answer: a score from 1 to 5 (REVIEW_SCORES), optionally with the
+    answer they'd want instead, which the assistant then follows as an example. Scores 4 and 5 count
+    as a good answer (rating 1), 1 to 3 as needing work (rating -1). Older reviews only have the rating."""
+    if score is not None:
+        if isinstance(score, bool) or str(score).strip() not in {str(s) for s in REVIEW_SCORES}:
+            raise ValueError("Score must be a whole number from 1 to 5.")
+        score = int(str(score).strip())
+        rating = 1 if score >= 4 else -1
     if rating not in (None, 1, -1):
         raise ValueError("Rating must be 1 (good) or -1 (needs work).")
     correction = (correction or "").strip()[:2000] or None
     conn = get_connection()
     try:
-        changed = conn.execute("UPDATE support_messages SET rating = ?, correction = ? WHERE id = ? "
-                               "AND role = 'assistant' AND staff_name IS NULL",
-                               (rating, correction, message_id)).rowcount
+        if score is None:
+            changed = conn.execute("UPDATE support_messages SET rating = ?, correction = ? WHERE id = ? "
+                                   "AND role = 'assistant' AND staff_name IS NULL",
+                                   (rating, correction, message_id)).rowcount
+        else:
+            changed = conn.execute("UPDATE support_messages SET review_score = ?, rating = ?, correction = ? "
+                                   "WHERE id = ? AND role = 'assistant' AND staff_name IS NULL",
+                                   (score, rating, correction, message_id)).rowcount
         if not changed:
             raise ValueError("Only the AI assistant's answers can be reviewed.")
         conn.commit()
     finally:
         conn.close()
     return {"ok": True}
+
+
+def customer_feedback(conversation_id, message_id, rating):
+    """The customer's thumbs up (1) or down (-1) on one of the assistant's answers in their own chat;
+    None takes it back. The random conversation id works as the key, as it does for polling."""
+    if rating is not None and (isinstance(rating, bool) or rating not in (1, -1)):
+        raise ValueError("Rating must be 1 (helpful) or -1 (not helpful).")
+    try:
+        message_id = int(message_id)
+    except (TypeError, ValueError):
+        message_id = None
+    conn = get_connection()
+    try:
+        changed = message_id is not None and conn.execute(
+            "UPDATE support_messages SET customer_rating = ? WHERE id = ? AND conversation_id = ? "
+            "AND role = 'assistant' AND staff_name IS NULL",
+            (None if rating is None else int(rating), message_id, str(conversation_id or ""))).rowcount
+        if not changed:
+            raise ValueError("Only the assistant's answers in your own chat can be rated.")
+        conn.commit()
+    finally:
+        conn.close()
+    return {"ok": True, "rating": rating}
 
 
 def _save(conn, conversation_id, role, content):

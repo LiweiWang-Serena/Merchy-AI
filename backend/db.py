@@ -158,13 +158,39 @@ SCHEMA = [
         created_at TEXT NOT NULL,
         rating INTEGER,
         correction TEXT,
-        staff_name TEXT)""",
+        staff_name TEXT,
+        customer_rating INTEGER,
+        review_score INTEGER)""",
     "CREATE INDEX IF NOT EXISTS idx_support_messages_conversation ON support_messages (conversation_id, id)",
+    # One row per AI reply: which model answered, timing, tokens, tools, errors (tracing.py)
+    """CREATE TABLE IF NOT EXISTS support_traces (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        conversation_id TEXT NOT NULL,
+        message_id INTEGER,
+        kind TEXT NOT NULL,
+        status TEXT NOT NULL,
+        provider TEXT,
+        model TEXT,
+        served_by TEXT,
+        prompt_version TEXT,
+        prompt_hash TEXT,
+        latency_ms INTEGER,
+        llm_calls INTEGER NOT NULL DEFAULT 0,
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        tools_json TEXT,
+        attempts_json TEXT,
+        error TEXT,
+        handoff INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL)""",
+    "CREATE INDEX IF NOT EXISTS idx_support_traces_conversation ON support_traces (conversation_id, id)",
+    "CREATE INDEX IF NOT EXISTS idx_support_traces_time ON support_traces (created_at)",
 ]
 # In dependency-free order: the migration script copies tables in this order.
 TABLES = ["products", "orders", "inventory_movements", "app_meta", "listings", "sync_log",
           "draft_listings", "product_references", "ebay_account", "ebay_pending_consent",
-          "ebay_imported_lines", "support_knowledge", "support_conversations", "support_messages"]
+          "ebay_imported_lines", "support_knowledge", "support_conversations", "support_messages",
+          "support_traces"]
 
 # Columns added after their table first shipped: databases created earlier
 # get them the next time the app starts. (table, column, type)
@@ -173,6 +199,8 @@ ADDED_COLUMNS = [
     ("support_messages", "staff_name", "TEXT"),          # set on replies written by a person
     ("support_conversations", "resolved_at", "TEXT"),
     ("support_conversations", "notified_at", "TEXT"),
+    ("support_messages", "customer_rating", "INTEGER"),   # the customer's thumbs up (1) or down (-1)
+    ("support_messages", "review_score", "INTEGER"),      # the team's score from 1 to 5
 ]
 
 _schema_ready = set()
