@@ -7,7 +7,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="stylesheet" href="/static/ops.css">
 <style>
-  :root { --blue: #2F5F8F; --blue-deep: #234A70; --blue-wash: #EAF1F8; --blue-line: #C9DAEA; --alert: var(--out, #B3261E); }
+  :root { --blue: #2F5F8F; --blue-deep: #234A70; --blue-mid: #7FA3C8; --blue-wash: #EAF1F8; --blue-line: #C9DAEA; --alert: var(--out, #B3261E); }
   [hidden] { display: none !important; }   /* .button-row's display: flex would otherwise show hidden rows */
   .intro { max-width: 72ch; }
   .status-line { border: 1px solid var(--rule); border-radius: 4px; padding: 12px 16px; }
@@ -155,6 +155,25 @@
   .rubric dt { font-weight: 700; color: var(--blue-deep); }
   .rubric dd { margin: 0; }
 
+  /* Alerts (on every tab), the period switch and the trend charts */
+  .alerts { display: grid; gap: 6px; margin: 0 0 12px; }
+  .alert { border: 1px solid; border-radius: 6px; padding: 9px 12px; font-size: 14px; line-height: 1.45; }
+  .alert strong { margin-right: 6px; }
+  .alert.critical { background: rgba(179,38,30,.07); border-color: rgba(179,38,30,.35); color: var(--alert); }
+  .alert.warning { background: rgba(140,100,24,.08); border-color: rgba(140,100,24,.35); color: var(--brass); }
+  .quality-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  .period { display: inline-flex; gap: 4px; }
+  .period button { font-size: 12.5px; padding: 3px 10px; }
+  .period button.on { background: var(--ink); color: #fff; border-color: var(--ink); }
+  .trends { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 10px; margin-top: 14px; }
+  .trend { border: 1px solid var(--blue-line); border-radius: 6px; padding: 10px 12px 6px; background: #fff; }
+  .trend h3 { font: 600 13px var(--sans); margin: 0; color: var(--ink); }
+  .trend .legend { display: flex; flex-wrap: wrap; gap: 10px; font-size: 11.5px; color: var(--dim); margin: 2px 0 4px; }
+  .trend .legend i { display: inline-block; width: 10px; height: 3px; border-radius: 2px; margin-right: 4px; vertical-align: middle; }
+  .trend svg { display: block; width: 100%; height: auto; }
+  .trend svg text { font: 9px var(--sans); fill: var(--dim); }
+  .trend svg .grid { stroke: var(--row); stroke-width: 1; }
+
   /* Feedback after an action: a toast at the bottom of the window, seen wherever the button was */
   #msg { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); z-index: 50; margin: 0;
          max-width: min(560px, calc(100vw - 32px)); padding: 10px 16px; border: 0; border-radius: 8px;
@@ -202,6 +221,8 @@
 <main>
   <div class="msg" id="msg" role="status" aria-live="polite"></div>
 
+  <div class="alerts" id="alerts" role="alert" hidden></div>
+
   <nav class="page-tabs" role="tablist" aria-label="Support sections">
     <button class="page-tab on" type="button" role="tab" id="page-tab-inbox" data-section="inbox"
             aria-controls="page-inbox" aria-selected="true">Inbox<span class="count" id="tab-count-waiting" hidden></span></button>
@@ -213,9 +234,17 @@
 
   <section class="page-panel" id="page-quality" role="tabpanel" aria-labelledby="page-tab-quality" hidden>
     <div class="status-line" id="status"></div>
-    <h2>How the assistant is doing <span class="muted">(last 7 days)</span></h2>
+    <div class="quality-head">
+      <h2>How the assistant is doing <span class="muted" id="metrics-period">(last 7 days)</span></h2>
+      <div class="period" role="group" aria-label="Period">
+        <button class="secondary on" type="button" data-days="7" aria-pressed="true">7 days</button>
+        <button class="secondary" type="button" data-days="30" aria-pressed="false">30 days</button>
+      </div>
+    </div>
     <div class="metrics" id="metrics"><p class="hint">Loading…</p></div>
+    <p class="hint" id="metrics-cost-note" hidden></p>
     <p class="hint" id="metrics-by-prompt" hidden></p>
+    <div class="trends" id="trends"></div>
     <p class="hint">From the trace of each AI reply, the customers' thumbs in the chat and your scores in the Inbox.</p>
     <h2>How to score the AI's answers</h2>
     <dl class="rubric" id="rubric"></dl>
@@ -362,7 +391,10 @@ const SCORE_HINTS = {
   2: "Misleading, or skipped a lookup or handoff it should have made",
   1: "Wrong, made up, or against the store's policies",
 };
+let metricsDays = 7;           // the Quality tab's period: 7 or 30 days
 const share = v => v === null || v === undefined ? "—" : Math.round(v * 100) + "%";
+const usd = v => v === null || v === undefined ? "—" : v === 0 ? "$0" :
+  "$" + (v < 0.01 ? v.toPrecision(2) : v.toFixed(v < 1 ? 3 : 2));
 const seconds = ms => ms === null || ms === undefined ? "—" : (ms / 1000).toFixed(1) + " s";
 
 function renderMetrics(m) {
@@ -378,9 +410,16 @@ function renderMetrics(m) {
     ["Your average score (1 to 5)", rv.count ? `${rv.average.toFixed(1)} from ${num(rv.count)}` : "Not scored yet",
      rv.count > 0 && rv.average < 3.5],
     ["Handed to a person", share(m.handoff_rate)],
+    ["Estimated cost", m.cost.total !== null ? `${usd(m.cost.total)} (${usd(m.cost.per_reply)} per reply)` : "Prices not set"],
   ];
   $("metrics").innerHTML = cards.map(([k, v, bad]) =>
     `<div class="metric${bad ? " bad" : ""}"><div class="v">${esc(v)}</div><div class="k">${esc(k)}</div></div>`).join("");
+  const unpriced = m.cost.unpriced_models;
+  $("metrics-cost-note").hidden = !unpriced.length;
+  $("metrics-cost-note").textContent = unpriced.length
+    ? `No price set for ${unpriced.join(", ")}: add it to MODEL_PRICES in backend/.env to include it in the cost.` : "";
+  renderAlerts(m.alerts || []);
+  renderTrends(m.daily || [], m.cost.priced_replies > 0);
   // With more than one prompt version in the period, compare them side by side.
   const versions = (m.by_prompt || []).filter(v => v.prompt_version !== "offline");
   $("metrics-by-prompt").hidden = versions.length < 2;
@@ -393,8 +432,95 @@ function renderMetrics(m) {
 }
 
 async function loadMetrics() {
-  try { renderMetrics(await call("/support/metrics?days=7")); } catch { /* keep the last numbers */ }
+  try { renderMetrics(await call(`/support/metrics?days=${metricsDays}`)); } catch { /* keep the last numbers */ }
 }
+
+// Alerts sit above the tabs, so they're seen from the Inbox too.
+function renderAlerts(list) {
+  $("alerts").hidden = !list.length;
+  $("alerts").innerHTML = list.map(a => `<div class="alert ${a.level === "critical" ? "critical" : "warning"}">
+    <strong>${a.level === "critical" ? "Problem" : "Check"}</strong>${esc(a.message)}</div>`).join("");
+}
+
+// A small line or bar chart as inline SVG (no chart library). series: [{label, color, values}], one value
+// per day or null for no data; format turns a value into its axis label.
+function chartSvg({ dates, series, kind = "line", format = v => String(v), floor = 0, ceiling = null }) {
+  const W = 300, H = 112, L = 36, R = 6, T = 8, B = 18;
+  const known = series.flatMap(s => s.values).filter(v => v !== null && v !== undefined);
+  if (!known.length) return `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="No data yet"><text x="${W / 2}" y="${H / 2}" text-anchor="middle">No data yet</text></svg>`;
+  const top = ceiling !== null ? ceiling : Math.max(...known) || 1;
+  const n = dates.length, span = W - L - R;
+  const x = i => kind === "bar" ? L + (i + 0.5) * span / n : (n === 1 ? L + span / 2 : L + i * span / (n - 1));
+  const y = v => T + (H - T - B) * (1 - (v - floor) / ((top - floor) || 1));
+  const day = d => d.slice(5);
+  let out = `<line class="grid" x1="${L}" x2="${W - R}" y1="${y(top)}" y2="${y(top)}"/>
+    <line class="grid" x1="${L}" x2="${W - R}" y1="${y(floor)}" y2="${y(floor)}"/>
+    <text x="${L - 4}" y="${y(top) + 3}" text-anchor="end">${esc(format(top))}</text>
+    <text x="${L - 4}" y="${y(floor) + 3}" text-anchor="end">${esc(format(floor))}</text>
+    <text x="${x(0)}" y="${H - 4}" text-anchor="${kind === "bar" ? "middle" : "start"}">${esc(day(dates[0]))}</text>
+    <text x="${x(n - 1)}" y="${H - 4}" text-anchor="${kind === "bar" ? "middle" : "end"}">${esc(day(dates[n - 1]))}</text>`;
+  for (const s of series) {
+    if (kind === "bar") {
+      const w = Math.max(2, span / n * 0.62);
+      s.values.forEach((v, i) => {
+        if (!v) return;
+        out += `<rect x="${x(i) - w / 2}" y="${y(v)}" width="${w}" height="${y(floor) - y(v)}" rx="1.5" style="fill:${s.color}">
+          <title>${esc(dates[i])}: ${esc(format(v))}</title></rect>`;
+      });
+      continue;
+    }
+    let path = "";      // separate segments where a day has no data
+    s.values.forEach((v, i) => {
+      if (v === null || v === undefined) return;
+      const prev = i > 0 ? s.values[i - 1] : null;
+      path += `${prev === null || prev === undefined ? "M" : "L"}${x(i).toFixed(1)},${y(v).toFixed(1)} `;
+    });
+    out += `<path d="${path}" style="fill:none;stroke:${s.color};stroke-width:1.8;stroke-linejoin:round"/>`;
+    s.values.forEach((v, i) => {
+      if (v === null || v === undefined) return;
+      out += `<circle cx="${x(i).toFixed(1)}" cy="${y(v).toFixed(1)}" r="2.4" style="fill:${s.color}">
+        <title>${esc(dates[i])} · ${esc(s.label)}: ${esc(format(v))}</title></circle>`;
+    });
+  }
+  return `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(series.map(s => s.label).join(", "))} by day">${out}</svg>`;
+}
+
+function renderTrends(daily, priced) {
+  const dates = daily.map(d => d.date);
+  const pick = key => daily.map(d => d[key] === undefined ? null : d[key]);
+  const rateMax = vals => Math.max(0.1, ...vals.filter(v => v !== null));
+  const failed = pick("error_rate"), backup = pick("fallback_rate");
+  const charts = [
+    { title: "AI replies per day", kind: "bar", series: [{ label: "Replies", color: "var(--blue)", values: pick("replies") }],
+      format: v => num(v) },
+    { title: "Failed and answered by a backup", series: [
+        { label: "Failed", color: "var(--alert)", values: failed },
+        { label: "Backup", color: "var(--brass)", values: backup }],
+      format: share, ceiling: rateMax([...failed, ...backup]) },
+    { title: "Reply time", series: [
+        { label: "Typical", color: "var(--blue)", values: pick("p50_ms") },
+        { label: "Slowest 5%", color: "var(--blue-mid)", values: pick("p95_ms") }],
+      format: seconds },
+    { title: "Customers who found it helpful", series: [
+        { label: "Helpful", color: "var(--in)", values: pick("positive_rate") }],
+      format: share, ceiling: 1 },
+  ];
+  if (priced) charts.push({ title: "Estimated cost per day", kind: "bar",
+    series: [{ label: "Cost", color: "var(--blue-deep)", values: pick("cost") }], format: usd });
+  $("trends").innerHTML = charts.map(c => `<div class="trend"><h3>${esc(c.title)}</h3>
+    <div class="legend">${c.series.map(s => `<span><i style="background:${s.color}"></i>${esc(s.label)}</span>`).join("")}</div>
+    ${chartSvg({ dates, ...c })}</div>`).join("");
+}
+
+document.querySelectorAll(".period [data-days]").forEach(b => b.onclick = () => {
+  metricsDays = Number(b.dataset.days);
+  document.querySelectorAll(".period [data-days]").forEach(x => {
+    x.classList.toggle("on", x === b);
+    x.setAttribute("aria-pressed", String(x === b));
+  });
+  $("metrics-period").textContent = `(last ${metricsDays} days)`;
+  loadMetrics();
+});
 
 // A tool call with what it looked up: search_products("brake pads"), get_product(SKU), check_order(#123)
 function toolText(x) {

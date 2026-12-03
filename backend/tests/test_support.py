@@ -760,3 +760,74 @@ def test_the_trace_notes_when_the_customer_wrote_from_a_product_page():
         [trace] = saved_traces()
     assert json.loads(trace["details_json"])["listing"] == sku
     assert "The customer is writing from this listing" in fake.calls[0]["system"]
+
+
+# ---- Trends, cost estimate and alerts (Quality tab) ----
+
+def add_trace(conn, created_at, status="ok", model="m1", input_tokens=0, output_tokens=0, latency_ms=1000,
+              attempts=None):
+    trace = tracing.Trace("conv_test", "chat")
+    trace.created_at, trace.status, trace.model = created_at, status, model
+    trace.input_tokens, trace.output_tokens, trace.latency_ms = input_tokens, output_tokens, latency_ms
+    trace.attempts = attempts or []
+    tracing.save(conn, trace, None)
+
+
+def test_metrics_have_a_point_per_day_and_a_cost_estimate():
+    from datetime import datetime, timedelta
+    from tests.test_marketplace import env
+    now = datetime.now()
+    with temp_database(), env(MODEL_PRICES="m1:1/2, not-a-price, m3:x/1"):
+        assert tracing.model_prices() == {"m1": (1.0, 2.0)}
+        conn = db.get_connection()
+        add_trace(conn, now.strftime("%Y-%m-%d %H:%M:%S"), input_tokens=1_000_000, output_tokens=500_000)
+        add_trace(conn, (now - timedelta(days=2)).strftime("%Y-%m-%d 10:00:00"), status="failed", model="m2")
+        conn.commit()
+        conn.close()
+        m = tracing.metrics(days=3)
+    assert [d["replies"] for d in m["daily"]] == [1, 0, 1]                  # oldest first, empty days kept
+    assert m["daily"][0]["error_rate"] == 1.0 and m["daily"][1]["error_rate"] is None
+    assert m["daily"][2]["cost"] == 2.0 and m["daily"][2]["tokens"] == 1_500_000
+    assert m["cost"] == {"total": 2.0, "per_reply": 2.0, "priced_replies": 1, "unpriced_models": ["m2"]}
+
+
+def test_alerts_flag_failures_backups_and_slow_replies_only_with_enough_replies():
+    from datetime import datetime
+    from tests.test_marketplace import env
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    backup = [{"model": "gemini:gemini-does-not-exist", "ok": False}, {"model": "gemini:gemini-3.1-flash-lite", "ok": True}]
+    with temp_database(), env(ALERT_P95_SECONDS="5"):
+        conn = db.get_connection()
+        for _ in range(4):
+            add_trace(conn, now)
+        add_trace(conn, now, status="failed")
+        assert [a["code"] for a in tracing.alerts(conn)] == ["errors"]          # 5 replies: enough to judge
+        add_trace(conn, now, status="fallback", attempts=backup)
+        add_trace(conn, now, status="fallback", attempts=backup, latency_ms=12000)
+        found = tracing.alerts(conn)
+        conn.close()
+    assert [a["code"] for a in found] == ["errors", "backup", "slow"]
+    assert found[0]["level"] == "critical" and "gemini:gemini-does-not-exist" in found[1]["message"]
+
+
+def test_no_alerts_below_the_minimum_number_of_replies():
+    from datetime import datetime
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with temp_database():
+        conn = db.get_connection()
+        for _ in range(4):
+            add_trace(conn, now, status="failed")
+        assert tracing.alerts(conn) == []
+        conn.close()
+
+
+def test_alerts_flag_unhappy_customers_and_low_scores():
+    with temp_database(), offline():
+        replies = [support_agent.chat(None, "How long does shipping take?") for _ in range(5)]
+        for i, r in enumerate(replies):
+            support_agent.customer_feedback(r["conversation_id"], r["message_id"], 1 if i == 0 else -1)
+            support_agent.review_message(r["message_id"], score=2)
+        found = tracing.alerts()
+        m = tracing.metrics(days=7)
+    assert [a["code"] for a in found] == ["helpful", "score"]
+    assert [a["code"] for a in m["alerts"]] == ["helpful", "score"]

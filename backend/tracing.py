@@ -19,6 +19,7 @@ import contextvars
 import hashlib
 import json
 import logging
+import os
 import re
 import time
 from contextlib import contextmanager
@@ -184,6 +185,31 @@ def for_conversation(conn, conversation_id):
 # Metrics for the Support page
 # ---------------------------------------------------------------------------
 
+# Prices are settings, not code, because they change: copy them from the provider's pricing page.
+#   MODEL_PRICES=gemini-3.5-flash-lite:0.30/2.50,gemini-3.1-flash-lite:0.25/1.50
+# (model:input/output, in US dollars per million tokens). Costs are worked out when the metrics are
+# read, so a corrected price also corrects past days.
+
+def model_prices():
+    prices = {}
+    for entry in os.environ.get("MODEL_PRICES", "").split(","):
+        name, _, pair = entry.strip().rpartition(":")      # rpartition: model names may contain ":"
+        try:
+            price_in, price_out = (float(x) for x in pair.split("/"))
+        except ValueError:
+            continue
+        if name and price_in >= 0 and price_out >= 0:
+            prices[name.strip()] = (price_in, price_out)
+    return prices
+
+
+def _cost(row, prices):
+    price = prices.get(row["model"])
+    if price is None:
+        return None
+    return ((row["input_tokens"] or 0) * price[0] + (row["output_tokens"] or 0) * price[1]) / 1_000_000
+
+
 def percentile(values, p):
     """Nearest-rank percentile; None for no values."""
     ordered = sorted(v for v in values if v is not None)
@@ -197,7 +223,8 @@ def _rate(part, whole):
     return round(part / whole, 4) if whole else None
 
 
-def _summarise(rows):
+def _summarise(rows, prices=None):
+    prices = prices or {}
     n = len(rows)
     latencies = [r["latency_ms"] for r in rows]
     tools = [t for r in rows for t in json.loads(r["tools_json"] or "[]")]
@@ -206,6 +233,7 @@ def _summarise(rows):
     scores = [r["review_score"] for r in rows if r["review_score"] is not None]
     input_tokens = sum(r["input_tokens"] or 0 for r in rows)
     output_tokens = sum(r["output_tokens"] or 0 for r in rows)
+    costs = [c for c in (_cost(r, prices) for r in rows) if c is not None]
     return {
         "replies": n,
         "error_rate": _rate(sum(1 for r in rows if r["status"] == "failed"), n),
@@ -216,6 +244,11 @@ def _summarise(rows):
                        "p50": percentile(latencies, 50), "p95": percentile(latencies, 95)},
         "tokens": {"input": input_tokens, "output": output_tokens,
                    "per_reply": round((input_tokens + output_tokens) / n) if n else None},
+        "cost": {"total": round(sum(costs), 6) if costs else None,
+                 "per_reply": round(sum(costs) / len(costs), 6) if costs else None,
+                 "priced_replies": len(costs),
+                 "unpriced_models": sorted({r["model"] for r in rows
+                                            if r["model"] and r["status"] != "offline" and r["model"] not in prices})},
         "tool_calls": len(tools),
         "tool_failure_rate": _rate(sum(1 for t in tools if not t.get("ok")), len(tools)),
         "customer_feedback": {"up": up, "down": down, "positive_rate": _rate(up, up + down)},
@@ -223,22 +256,52 @@ def _summarise(rows):
     }
 
 
+def _chat_rows(conn, since):
+    return [dict(r) for r in conn.execute(
+        """SELECT t.created_at, t.status, t.model, t.prompt_version, t.latency_ms, t.input_tokens, t.output_tokens,
+                  t.tools_json, t.attempts_json, t.handoff, m.customer_rating, m.review_score
+           FROM support_traces t LEFT JOIN support_messages m ON m.id = t.message_id
+           WHERE t.kind = 'chat' AND t.created_at >= ? ORDER BY t.id""", (since,)).fetchall()]
+
+
+def _daily(rows, days, prices, today):
+    """One point per calendar day, oldest first; days without replies are kept (as empty) so the
+    trend charts show the gaps."""
+    buckets = {(today - timedelta(days=i)).isoformat(): [] for i in range(days - 1, -1, -1)}
+    for row in rows:
+        day = (row["created_at"] or "")[:10]
+        if day in buckets:
+            buckets[day].append(row)
+    points = []
+    for day, group in buckets.items():
+        s = _summarise(group, prices)
+        points.append({"date": day, "replies": s["replies"], "error_rate": s["error_rate"],
+                       "fallback_rate": s["fallback_rate"], "p50_ms": s["latency_ms"]["p50"],
+                       "p95_ms": s["latency_ms"]["p95"],
+                       "ratings": s["customer_feedback"]["up"] + s["customer_feedback"]["down"],
+                       "positive_rate": s["customer_feedback"]["positive_rate"],
+                       "average_score": s["review"]["average"], "cost": s["cost"]["total"],
+                       "tokens": s["tokens"]["input"] + s["tokens"]["output"]})
+    return points
+
+
 def metrics(conn=None, days=7):
-    """How the assistant did with customers over the last `days` days, overall and per model."""
+    """How the assistant did with customers over the last `days` calendar days (today included):
+    overall, per day, per model and per prompt version, with the cost estimate and current alerts."""
     own = conn is None
     if own:
         import db
         conn = db.get_connection()
-    since = (datetime.now() - timedelta(days=days)).strftime(FMT)
+    today = datetime.now().date()
+    since = (today - timedelta(days=days - 1)).strftime("%Y-%m-%d") + " 00:00:00"
+    prices = model_prices()
     try:
-        rows = [dict(r) for r in conn.execute(
-            """SELECT t.status, t.model, t.prompt_version, t.latency_ms, t.input_tokens, t.output_tokens,
-                      t.tools_json, t.handoff, m.customer_rating, m.review_score
-               FROM support_traces t LEFT JOIN support_messages m ON m.id = t.message_id
-               WHERE t.kind = 'chat' AND t.created_at >= ? ORDER BY t.id""", (since,)).fetchall()]
+        rows = _chat_rows(conn, since)
+        current_alerts = alerts(conn)
     finally:
         if own:
             conn.close()
+
     def groups(column):
         found = {}
         for row in rows:
@@ -246,7 +309,90 @@ def metrics(conn=None, days=7):
             found.setdefault(name, []).append(row)
         return sorted(found.items())
 
-    return {"days": days, **_summarise(rows),
-            "by_model": [{"model": name, **_summarise(group)} for name, group in groups("model")],
+    return {"days": days, **_summarise(rows, prices),
+            "daily": _daily(rows, days, prices, today),
+            "by_model": [{"model": name, **_summarise(group, prices)} for name, group in groups("model")],
             # Compare prompt versions on live traffic: errors, latency, tokens, thumbs and scores per version
-            "by_prompt": [{"prompt_version": name, **_summarise(group)} for name, group in groups("prompt_version")]}
+            "by_prompt": [{"prompt_version": name, **_summarise(group, prices)} for name, group in groups("prompt_version")],
+            "alerts": current_alerts}
+
+
+# ---------------------------------------------------------------------------
+# Alerts: problems worth a look, shown at the top of the Support page
+# ---------------------------------------------------------------------------
+# Thresholds can be changed in backend/.env. Reliability is judged on the last ALERT_WINDOW_HOURS,
+# quality (what customers and the team say) on the last 7 days, and nothing is raised on fewer than
+# ALERT_MIN_REPLIES replies or ratings, so one bad reply doesn't set off an alarm.
+
+ALERT_DEFAULTS = {
+    "ALERT_WINDOW_HOURS": 24,
+    "ALERT_MIN_REPLIES": 5,
+    "ALERT_ERROR_RATE": 0.05,      # replies where every model failed
+    "ALERT_BACKUP_RATE": 0.20,     # replies answered by a backup: the main model is failing
+    "ALERT_P95_SECONDS": 10,       # the slowest 5% of replies
+    "ALERT_HELPFUL_RATE": 0.70,    # customers' thumbs up, out of all thumbs
+    "ALERT_MIN_SCORE": 3.0,        # the team's average score
+}
+
+
+def _setting(name):
+    try:
+        return float(os.environ.get(name, "").strip() or ALERT_DEFAULTS[name])
+    except ValueError:
+        return float(ALERT_DEFAULTS[name])
+
+
+def _pct(value):
+    return f"{round(value * 100)}%"
+
+
+def alerts(conn=None, now=None):
+    """The current alerts, most serious first: [{level: critical|warning, code, message}]."""
+    own = conn is None
+    if own:
+        import db
+        conn = db.get_connection()
+    now = now or datetime.now()
+    hours, minimum = _setting("ALERT_WINDOW_HOURS"), _setting("ALERT_MIN_REPLIES")
+    window_start = (now - timedelta(hours=hours)).strftime(FMT)
+    week_start = (now - timedelta(days=7)).strftime(FMT)
+    try:
+        rows = _chat_rows(conn, min(window_start, week_start))
+    finally:
+        if own:
+            conn.close()
+    recent = [r for r in rows if (r["created_at"] or "") >= window_start]
+    week = [r for r in rows if (r["created_at"] or "") >= week_start]
+    span = f"{hours:g} hours"
+    found = []
+    if len(recent) >= minimum:
+        s = _summarise(recent)
+        if s["error_rate"] is not None and s["error_rate"] > _setting("ALERT_ERROR_RATE"):
+            found.append({"level": "critical", "code": "errors",
+                          "message": f"{_pct(s['error_rate'])} of AI replies in the last {span} failed on every model: "
+                                     f"customers got the 'having trouble' answer. Check the backend logs."})
+        if s["fallback_rate"] is not None and s["fallback_rate"] > _setting("ALERT_BACKUP_RATE"):
+            failing = [json.loads(r["attempts_json"] or "[]") for r in recent if r["status"] == "fallback"]
+            mains = sorted({a[0]["model"] for a in failing if a and a[0].get("model")})
+            found.append({"level": "warning", "code": "backup",
+                          "message": f"{_pct(s['fallback_rate'])} of AI replies in the last {span} were answered by a "
+                                     f"backup model, so the main model ({', '.join(mains) or 'unknown'}) is failing or "
+                                     f"misconfigured. Check SUPPORT_MODEL and the logs."})
+        p95 = s["latency_ms"]["p95"]
+        if p95 is not None and p95 > _setting("ALERT_P95_SECONDS") * 1000:
+            found.append({"level": "warning", "code": "slow",
+                          "message": f"The slowest 5% of AI replies in the last {span} took over {p95 / 1000:.1f} s "
+                                     f"(alert above {_setting('ALERT_P95_SECONDS'):g} s)."})
+    week_summary = _summarise(week)
+    thumbs = week_summary["customer_feedback"]
+    rated = thumbs["up"] + thumbs["down"]
+    if rated >= minimum and thumbs["positive_rate"] < _setting("ALERT_HELPFUL_RATE"):
+        found.append({"level": "warning", "code": "helpful",
+                      "message": f"Only {_pct(thumbs['positive_rate'])} of customer ratings in the last 7 days were "
+                                 f"helpful ({rated} ratings). Look at the answers marked not helpful."})
+    review = week_summary["review"]
+    if review["count"] >= minimum and review["average"] < _setting("ALERT_MIN_SCORE"):
+        found.append({"level": "warning", "code": "score",
+                      "message": f"Your average score for AI answers in the last 7 days is {review['average']:.1f} "
+                                 f"from {review['count']} scored answers."})
+    return found
