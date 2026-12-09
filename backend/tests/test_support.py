@@ -90,7 +90,7 @@ def test_the_assistant_looks_products_up_and_answers_with_real_data():
         convo = support_agent.get_conversation(result["conversation_id"])
     assert result["reply"] == "We have a few carburetors in stock!" and result["mode"] == "ai"
     first, second = fake.calls
-    assert first["model"] == support_agent.DEFAULT_MODEL and first["tools"] == support_agent.model_tools()
+    assert first["model"] == support_agent.DEFAULT_MODEL and first["tools"] == support_agent.TOOLS
     assert first["messages"] == [{"role": "user", "content": "Do you have carburetors?"}]
     tool_result = second["messages"][-1]["content"][0]
     assert tool_result["type"] == "tool_result" and tool_result["tool_use_id"] == "t1"
@@ -224,31 +224,35 @@ def slack_recorder():
         notifications.send_slack, notifications.BACKGROUND = original, background
 
 
-def test_a_person_takes_over_the_ai_waits_and_resumes_after_resolving():
+def test_the_ai_keeps_helping_until_a_person_replies_then_waits_until_resolved():
     with temp_database(), slack_recorder() as slack:
         support_agent.save_settings({"staff_name": "Serena"})
         fake = FakeClaude(
             response("tool_use", tool_use("t1", "request_human", {"email": "kim@example.com", "summary": "Bulk order."})),
             response("end_turn", text("I've asked the team to jump in.")),
+            response("end_turn", text("Yes, I'm here! Serena will reply soon. Anything I can check meanwhile?")),
             response("end_turn", text("Glad Serena could help! Anything else?")))
         with claude(fake):
             handoff = support_agent.chat(None, "I need 40 carburetors, can a person help? kim@example.com")
             convo_id = handoff["conversation_id"]
-            waiting = support_agent.chat(convo_id, "Are you there?")
-            assert len(fake.calls) == 2                          # the assistant stayed quiet
+            meanwhile = support_agent.chat(convo_id, "Are you there?")        # nobody has replied yet: the AI helps
             support_agent.staff_reply(convo_id, "Hi Kim, this is Serena. I can do 40 at $19 each.")
-            new = support_agent.messages_after(convo_id, waiting["customer_message_id"])
+            new = support_agent.messages_after(convo_id, meanwhile["message_id"])
+            quiet = support_agent.chat(convo_id, "Great, can you send an invoice?")   # Serena has taken over
+            assert len(fake.calls) == 3
             support_agent.resolve(convo_id)
             after = support_agent.chat(convo_id, "Thanks, that works!")
     assert handoff["needs_human"] and handoff["notice"] == support_agent.HUMAN_NOTICE
-    assert waiting["mode"] == "waiting" and waiting["reply"] is None
+    assert meanwhile["reply"].startswith("Yes, I'm here") and meanwhile["needs_human"]
+    assert support_agent.WAITING_NOTE.strip() in fake.calls[2]["system"]    # it knows the team has the chat
+    assert quiet["mode"] == "waiting" and quiet["reply"] is None
     assert new["messages"] == [{"id": new["messages"][0]["id"], "role": "staff", "staff_name": "Serena",
                                 "text": "Hi Kim, this is Serena. I can do 40 at $19 each."}]
     assert after["reply"] == "Glad Serena could help! Anything else?" and not after["needs_human"]
-    history = fake.calls[2]["messages"]
+    history = fake.calls[3]["messages"]
     assert {"role": "assistant", "content": "[Serena, a person on the team, replied:] Hi Kim, this is Serena. "
             "I can do 40 at $19 each."} in history
-    assert len(slack) == 1                                      # one alert; the follow-up came within 10 minutes
+    assert len(slack) == 1                                      # one alert; the follow-ups came within 10 minutes
     assert "Bulk order." in slack[0] and "kim@example.com" in slack[0]
     assert f"https://shop.test/admin/support?c={convo_id}" in slack[0]
 
@@ -428,8 +432,8 @@ def test_gemini_sees_the_model_side_as_model_and_merged_customer_messages():
         adapter = support_agent.GeminiAdapter(fake, FakeGeminiTypes, "gemini-2.5-flash")
         with claude(adapter):
             convo_id = support_agent.chat(None, "Hello")["conversation_id"]
-            support_agent.run_tool("request_human", {"summary": "x"}, convo_id)
-            support_agent.chat(convo_id, "First while waiting")      # AI paused: saved, not sent
+            support_agent.staff_reply(convo_id, "Let me check that for you.")
+            support_agent.chat(convo_id, "First while waiting")      # a person took over: saved, not sent
             support_agent.resolve(convo_id)
             support_agent.chat(convo_id, "Second message")
     contents = fake.calls[1]["contents"]
@@ -707,8 +711,8 @@ def test_backups_come_from_the_settings_in_order():
 # ---- Prompt v3: search before saying no, fitment from the listing, policies with their conditions ----
 
 def test_v3_instructions_search_again_ask_before_saying_no_and_keep_conditions():
-    prompt = support_agent.build_system_prompt(support_agent.DEFAULT_SETTINGS, [], [], "support-v3")
-    assert "support-v3" in support_agent.PROMPT_RULES
+    prompt = support_agent.build_system_prompt(support_agent.DEFAULT_SETTINGS, [], [])
+    assert support_agent.PROMPT_VERSION == "support-v3"
     assert "search in English whatever language the customer uses" in prompt
     assert "search again with other names for the part" in prompt
     assert "ask one short question that narrows it down" in prompt
@@ -846,12 +850,12 @@ def test_v4_adds_the_demo_rules_and_keeps_the_rest_of_v3():
 
 
 def test_the_setting_picks_the_version_and_an_unknown_one_falls_back(monkeypatch):
-    assert support_agent.prompt_version() == support_agent.PROMPT_VERSION == "support-v5"
+    assert support_agent.prompt_version() == support_agent.PROMPT_VERSION == "support-v3"
     monkeypatch.setenv("SUPPORT_PROMPT_VERSION", "support-v4")
     assert support_agent.prompt_version() == "support-v4"
     assert "Don't go in circles" in support_agent.build_system_prompt(support_agent.DEFAULT_SETTINGS, [], [])
     monkeypatch.setenv("SUPPORT_PROMPT_VERSION", "support-v99")
-    assert support_agent.prompt_version() == "support-v5"
+    assert support_agent.prompt_version() == "support-v3"
 
 
 def test_each_reply_records_the_prompt_version_it_used(monkeypatch):
@@ -893,3 +897,34 @@ def test_a_v5_reply_sends_the_v5_tools_to_the_model(monkeypatch):
             support_agent.chat(None, "How fast do you ship?")
     handoff = next(tool for tool in fake.calls[0]["tools"] if tool["name"] == "request_human")
     assert "don't wait for an email address" in handoff["description"]
+
+
+# ---- Prompt v6: help first, offer a person, hand off only when the customer asks or agrees ----
+
+def test_v6_helps_first_and_hands_off_only_when_the_customer_agrees(monkeypatch):
+    monkeypatch.setenv("SUPPORT_PROMPT_VERSION", "support-v6")
+    with temp_database(), slack_recorder() as slack:
+        fake = FakeClaude(
+            response("end_turn", text("Sorry it arrived broken. Faulty items can be returned on eBay under the Money "
+                                      "Back Guarantee, and we pay return shipping. Would you like a person on our "
+                                      "team to take it from here?")),
+            response("tool_use", tool_use("t1", "request_human", {"summary": "Broken carburetor, wants a refund."})),
+            response("end_turn", text("Done! A person on our team will reply right here.")))
+        with claude(fake):
+            first = support_agent.chat(None, "The carburetor I received is broken and I want a refund.")
+            assert not first["needs_human"] and first["notice"] is None and slack == []   # no automatic handoff
+            agreed = support_agent.chat(first["conversation_id"], "Yes please.")
+    assert agreed["needs_human"] and agreed["notice"] == support_agent.HUMAN_NOTICE and len(slack) == 1
+    assert "help them yourself first" in fake.calls[0]["system"]
+    handoff_tool = next(t for t in fake.calls[0]["tools"] if t["name"] == "request_human")
+    assert "only when the customer asks for a person" in handoff_tool["description"]
+    assert "Don't ask for an email address" in fake.calls[2]["messages"][-1]["content"][0]["content"]   # the tool's note
+
+
+def test_before_v6_the_safety_net_still_hands_order_problems_over(monkeypatch):
+    monkeypatch.setenv("SUPPORT_PROMPT_VERSION", "support-v5")
+    with temp_database(), slack_recorder() as slack:
+        fake = FakeClaude(response("end_turn", text("So sorry! Send photos within 7 days and we'll sort it out.")))
+        with claude(fake):
+            result = support_agent.chat(None, "The carburetor I received is broken and I want a refund.")
+    assert result["needs_human"] and len(slack) == 1

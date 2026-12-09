@@ -63,10 +63,14 @@ MAX_MESSAGES_PER_MINUTE = 12                  # per visitor IP, protects the API
 MAX_TOOL_ROUNDS = 5
 HISTORY_MESSAGES = 20
 NOTIFY_AGAIN_MINUTES = 10                     # while waiting, remind the team at most this often
+# Added to the instructions while the conversation waits for a person who hasn't replied yet.
+WAITING_NOTE = ("\n\nThis conversation has already been passed to a person on the team, who will reply here. "
+                "Until they do, keep helping with what you can. Don't hand it off again or ask for an email "
+                "address, and don't promise refunds or replacements: the team decides those.")
 HUMAN_NOTICE = ("A person from our team will reply here. You can keep typing; "
                 "they'll see everything you write.")
 FMT = "%Y-%m-%d %H:%M:%S"
-PROMPT_VERSION = "support-v5"                 # the instructions the site uses; see PROMPT_RULES below
+PROMPT_VERSION = "support-v3"                 # the instructions the site uses; see PROMPT_RULES below
 RETRY_DELAY_SECONDS = 0.5                     # one retry after a temporary error (rate limit, 5xx, timeout)
 TRANSIENT_STATUS = {408, 429, 500, 502, 503, 504}
 BREAKER_THRESHOLD = 3                         # failures in a row before a model is skipped...
@@ -158,7 +162,11 @@ _HANDOFF_V5 = ("Hand the conversation to a person on the team, who will reply in
                "wrong, damaged, missing or late item. Call it in the same reply, with a one-line summary of "
                "what they need; don't wait for an email address first. Pass the email only if the customer "
                "has given one.")
-TOOL_OVERRIDES = {"support-v5": {"request_human": _HANDOFF_V5}}
+# v6: the customer decides whether a person takes over.
+_HANDOFF_V6 = ("Pass the chat to a person on the team, who will reply in this chat. Use it only when the "
+               "customer asks for a person, or says yes after you offered one. Include a one-line summary of "
+               "what they need. Don't ask for an email address; pass it only if the customer has given one.")
+TOOL_OVERRIDES = {"support-v5": {"request_human": _HANDOFF_V5}, "support-v6": {"request_human": _HANDOFF_V6}}
 
 
 def model_tools(version=None):
@@ -623,7 +631,23 @@ _ORDER_PROBLEMS_V5 = (
     "this chat. If they are just asking about a policy, or a what-if, answer it without handing off.")
 _RULES_V5 = [_ORDER_PROBLEMS_V5 if rule.startswith("Order problems need a person") else rule for rule in _RULES_V4]
 
-PROMPT_RULES = {"support-v3": _RULES_V3, "support-v4": _RULES_V4, "support-v5": _RULES_V5}
+# v6: the customer decides. The first evaluation counted "hand every order problem to a person at once"
+# as right, so v5 passed nearly every after-sale chat to staff: the opposite of what the assistant is
+# for. v6 helps first, offers a person, and hands off when the customer asks or agrees. The safety net
+# and the handoff tool's note follow the same rule (CONSENT_FIRST).
+_ORDER_PROBLEMS_V6 = (
+    "Order problems: when the customer says something already went wrong (a wrong, damaged, broken, "
+    "defective or missing item, a part that doesn't fit, a late or lost package, or they want a refund, "
+    "return or replacement), help them yourself first. In one sentence from the articles, tell them what "
+    "the store's policy says happens next and what they can do themselves (for example, open a return on "
+    "eBay under the Money Back Guarantee), and ask for the order number if it would help. Then ask whether "
+    "they'd like a person on the team to take it from here. Call request_human only when they ask for a "
+    "person or say yes, and then in that same reply. Don't ask for an email address. If they are just "
+    "asking about a policy, or a what-if, answer it without offering a handoff.")
+_RULES_V6 = [_ORDER_PROBLEMS_V6 if rule.startswith("Order problems need a person") else rule for rule in _RULES_V5]
+CONSENT_FIRST = {"support-v6"}
+
+PROMPT_RULES = {"support-v3": _RULES_V3, "support-v4": _RULES_V4, "support-v5": _RULES_V5, "support-v6": _RULES_V6}
 _warned_versions = set()
 
 
@@ -750,6 +774,9 @@ def _request_human(conversation_id, email, summary):
         conn.close()
     notifications.notify(conversation_id, "A customer asked for a person",
                          [("What they need", summary), ("Email", email or "not given yet")])
+    if prompt_version() in CONSENT_FIRST:
+        return {"handed_off": True, "note": "The team has been notified, and a person will reply in this chat. "
+                "Tell the customer that, and keep helping meanwhile. Don't ask for an email address."}
     return {"handed_off": True,
             "note": "The team has been notified and will reply by email." if email else
                     "The team has been notified. If the customer hasn't given an email, ask for one."}
@@ -808,6 +835,9 @@ def chat(conversation_id, message, context_sku=None):
         convo = conn.execute("SELECT needs_human, notified_at, customer_email FROM support_conversations "
                              "WHERE id = ?", (conversation_id,)).fetchone()
         waiting = bool(convo["needs_human"])
+        last_ours = conn.execute("SELECT staff_name FROM support_messages WHERE conversation_id = ? AND "
+                                 "role = 'assistant' ORDER BY id DESC LIMIT 1", (conversation_id,)).fetchone()
+        staff_replied = bool(last_ours and last_ours["staff_name"])
         remind = waiting and (not convo["notified_at"] or
                               (datetime.now() - datetime.strptime(convo["notified_at"], FMT)).total_seconds()
                               > NOTIFY_AGAIN_MINUTES * 60)
@@ -818,17 +848,19 @@ def chat(conversation_id, message, context_sku=None):
     finally:
         conn.close()
 
-    # Handed to a person: the assistant stays quiet; the person sees the message on the Support page.
-    if waiting:
-        if remind:
-            notifications.notify(conversation_id, "A customer is waiting for a reply",
-                                 [("Latest message", message), ("Email", convo["customer_email"])])
+    if remind:
+        notifications.notify(conversation_id, "A customer is waiting for a reply",
+                             [("Latest message", message), ("Email", convo["customer_email"])])
+    # Handed to a person: until they reply, the assistant keeps helping (WAITING_NOTE tells it the team
+    # has the conversation). Once they have replied, or with no AI to help, it stays quiet until they
+    # hand the conversation back (resolve).
+    client = CLIENT_FACTORY()
+    if waiting and (staff_replied or client is None):
         return {"conversation_id": conversation_id, "reply": None, "notice": HUMAN_NOTICE,
                 "customer_message_id": customer_message_id, "message_id": None,
                 "needs_human": True, "mode": "waiting"}
 
     with tracing.recording(conversation_id, "chat") as trace:
-        client = CLIENT_FACTORY()
         if client is None and wants_person(message):
             # Even without the AI, asking for a person hands the conversation over.
             _request_human(conversation_id, None, f"Asked for a person: {message[:200]}")
@@ -842,6 +874,8 @@ def chat(conversation_id, message, context_sku=None):
                 trace.details["listing"] = str(context_sku)[:120]
             version = prompt_version()
             system = build_system_prompt(settings, knowledge, examples, version) + listing
+            if waiting:
+                system += WAITING_NOTE
             trace.set_prompt(version, system)
             reply, mode = _answer(client, system, history, message, conversation_id, knowledge), "ai"
             reply, fixed = tidy_links(reply)
@@ -850,8 +884,10 @@ def chat(conversation_id, message, context_sku=None):
         if mode == "offline":
             trace.status, trace.provider = "offline", "offline"
 
-        # Safety net: the model sometimes explains the policy but forgets to hand off.
-        if mode == "ai" and reports_problem(message) and not _handed_off(conversation_id):
+        # Safety net: the model sometimes explains the policy but forgets to hand off. From v6 the
+        # customer decides whether a person takes over, so it stays out (CONSENT_FIRST).
+        if (mode == "ai" and version not in CONSENT_FIRST and reports_problem(message)
+                and not _handed_off(conversation_id)):
             _request_human(conversation_id, None, f"Order problem (automatic handoff): {message[:200]}")
 
         conn = get_connection()
