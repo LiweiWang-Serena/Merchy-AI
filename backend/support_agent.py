@@ -66,7 +66,7 @@ NOTIFY_AGAIN_MINUTES = 10                     # while waiting, remind the team a
 HUMAN_NOTICE = ("A person from our team will reply here. You can keep typing; "
                 "they'll see everything you write.")
 FMT = "%Y-%m-%d %H:%M:%S"
-PROMPT_VERSION = "support-v3"                 # the instructions the site uses; see PROMPT_RULES below
+PROMPT_VERSION = "support-v5"                 # the instructions the site uses; see PROMPT_RULES below
 RETRY_DELAY_SECONDS = 0.5                     # one retry after a temporary error (rate limit, 5xx, timeout)
 TRANSIENT_STATUS = {408, 429, 500, 502, 503, 504}
 BREAKER_THRESHOLD = 3                         # failures in a row before a model is skipped...
