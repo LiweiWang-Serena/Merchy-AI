@@ -259,6 +259,13 @@ def api_support_conversation(conversation_id):
     return _support_errors(lambda: support_agent.get_conversation(conversation_id))
 
 
+@app.route("/api/support/messages/<int:message_id>/polish", methods=["POST"])
+def api_support_polish(message_id):
+    """Admin: the corrected answer with its wording fixed and the facts left alone (not saved)."""
+    body = request.get_json(silent=True) or {}
+    return _support_errors(lambda: support_agent.polish_reply(message_id, body.get("text")))
+
+
 @app.route("/api/support/messages/<int:message_id>/review", methods=["POST"])
 def api_support_review(message_id):
     body = request.get_json(silent=True) or {}

@@ -928,3 +928,45 @@ def test_before_v6_the_safety_net_still_hands_order_problems_over(monkeypatch):
         with claude(fake):
             result = support_agent.chat(None, "The carburetor I received is broken and I want a refund.")
     assert result["needs_human"] and len(slack) == 1
+
+
+# ---- Polishing a corrected answer: the wording changes, the facts don't ----
+
+def _ai_reply_id():
+    with claude(FakeClaude(response("end_turn", text("Send photos and we will refund.")))):
+        return support_agent.chat(None, "The carburetor arrived broken.")["message_id"]
+
+
+def test_polish_fixes_the_wording_and_flags_any_fact_the_edit_changed():
+    draft = "please send us photos of the item and box , once its delived within 7 days. and we'll refund"
+    with temp_database():
+        message_id = _ai_reply_id()
+        good = FakeClaude(response("end_turn", text('"Please send us photos of the item and the box within 7 days '
+                                                    'of delivery, and we\'ll refund you."')))
+        with claude(good):
+            kept = support_agent.polish_reply(message_id, draft)
+        bad = FakeClaude(response("end_turn", text("Please send us photos of the item and the box, and we'll "
+                                                   "refund you within 2 business days.")))
+        with claude(bad):
+            changed = support_agent.polish_reply(message_id, draft)
+        kinds = [t["kind"] for t in saved_traces()]
+    assert kept["polished"].startswith("Please send us photos") and kept["changed"]      # the quotes are taken off
+    assert kept["removed"] == [] and kept["added"] == []
+    assert changed["removed"] == ["7 days"] and changed["added"] == ["2 business days"]
+    assert "Keep every fact exactly as written" in good.calls[0]["system"]
+    assert "The customer wrote: The carburetor arrived broken." in good.calls[0]["messages"][-1]["content"]
+    assert kinds.count("chat") == 1 and kinds.count("polish") == 2      # traced, but not as chat replies
+
+
+def test_only_the_team_can_polish_and_an_empty_answer_is_refused():
+    import app as app_module
+    from tests.test_store_import import admin_client
+    with temp_database():
+        url = f"/api/support/messages/{_ai_reply_id()}/polish"
+        anonymous = app_module.app.test_client().post(url, json={"text": "hi ther"})
+        with claude(FakeClaude(response("end_turn", text("Hi there!")))):
+            ok = admin_client().post(url, json={"text": "hi ther"})
+        empty = admin_client().post(url, json={"text": "  "})
+    assert anonymous.status_code == 401
+    assert ok.status_code == 200 and ok.get_json()["polished"] == "Hi there!"
+    assert empty.status_code == 400 and "Write the corrected answer first" in empty.get_json()["error"]

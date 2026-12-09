@@ -73,6 +73,12 @@
   .bubble textarea { margin-top: 6px; min-height: 64px; }
   .bubble .button-row { justify-content: flex-end; }
   .correction-note { font-size: 12px; color: var(--in); }
+  .polish-box { margin-top: 8px; padding: 10px 12px; border: 1px solid #e3dccb; border-radius: 10px;
+                background: #fffdf6; font-size: 13.5px; }
+  .polish-box .polish-head { font-weight: 600; margin-bottom: 4px; }
+  .polish-box mark { background: #fde9a8; border-radius: 3px; padding: 0 1px; }
+  .polish-box .polish-warn { margin-top: 6px; color: #8a5a00; }
+  .polish-box .button-row { margin-top: 8px; gap: 8px; }
 
   .reply-box { border-top: 1px solid var(--row); padding: 10px 16px 12px; background: #fff; position: relative; }
   .reply-tools { display: flex; gap: 8px; align-items: center; margin-bottom: 6px; font-size: 12.5px; color: var(--dim); }
@@ -697,7 +703,10 @@ function messageHtml(m) {
         </div>
         <textarea placeholder="Write the answer you'd want instead. The assistant will follow it as an example."
           ${showFix ? "" : "hidden"}>${esc(m.correction || "")}</textarea>
-        <div class="button-row" ${showFix ? "" : "hidden"}><button class="primary" type="button" data-save>Save corrected answer</button></div>` : ""}
+        <div class="polish-box" hidden></div>
+        <div class="button-row" ${showFix ? "" : "hidden"}><button class="secondary" type="button" data-polish
+          title="Fix spelling, grammar and tone. The facts stay as you wrote them.">Polish wording</button>
+          <button class="primary" type="button" data-save>Save corrected answer</button></div>` : ""}
     </div>`;
 }
 
@@ -797,6 +806,40 @@ function wireQuickReplies() {
   });
 }
 
+// The words of the suggestion that aren't in the person's version, marked (longest common subsequence).
+function diffHtml(before, after) {
+  const a = before.split(/\s+/).filter(Boolean), parts = after.split(/(\s+)/), b = parts.filter(t => t.trim());
+  const L = Array.from({ length: a.length + 1 }, () => new Array(b.length + 1).fill(0));
+  for (let i = a.length - 1; i >= 0; i--)
+    for (let j = b.length - 1; j >= 0; j--)
+      L[i][j] = a[i] === b[j] ? L[i + 1][j + 1] + 1 : Math.max(L[i + 1][j], L[i][j + 1]);
+  const same = new Set();
+  for (let i = 0, j = 0; i < a.length && j < b.length;) {
+    if (a[i] === b[j]) { same.add(j); i++; j++; } else if (L[i + 1][j] >= L[i][j + 1]) i++; else j++;
+  }
+  let k = 0;
+  return parts.map(t => {
+    if (!t.trim()) return esc(t);
+    return same.has(k++) ? esc(t) : `<mark>${esc(t)}</mark>`;
+  }).join("");
+}
+
+// Show the AI's edit next to the person's version: they use it or keep theirs. Nothing is saved here.
+function showPolish(panel, box, original, r) {
+  if (!r.changed) { panel.hidden = true; note("Nothing to fix: the wording already reads well.", "ok"); return; }
+  const facts = [...r.removed.map(f => `dropped “${f}”`), ...r.added.map(f => `added “${f}”`)];
+  panel.innerHTML = `
+    <div class="polish-head">Suggested wording <span class="muted">(changes highlighted)</span></div>
+    <div>${diffHtml(original, r.polished)}</div>
+    ${facts.length ? `<div class="polish-warn">Check the facts: the edit ${esc(facts.join(", "))}. Use it only if that's right.</div>` : ""}
+    <div class="button-row"><button class="secondary" type="button" data-keep>Keep mine</button>
+      <button class="primary" type="button" data-use>Use this</button></div>`;
+  panel.hidden = false;
+  panel.querySelector("[data-use]").onclick = () => { box.value = r.polished; panel.hidden = true; box.focus(); };
+  panel.querySelector("[data-keep]").onclick = () => { panel.hidden = true; box.focus(); };
+  panel.querySelector("[data-use]").focus();       // focus stays in the message, so a refresh won't redraw it
+}
+
 function wireReviews(id) {
   $("conversation").querySelectorAll(".bubble.assistant").forEach(el => {
     const box = el.querySelector("textarea"), save = el.querySelector("[data-save]"), row = el.querySelector(".review");
@@ -823,6 +866,18 @@ function wireReviews(id) {
       if (!(await review(el.dataset.id, Number(el.dataset.score) || 3, box.value))) return;
       note("Saved. The assistant will use this answer as an example from now on.", "ok");
       openConversation(id, true);
+    };
+    const polish = el.querySelector("[data-polish]"), panel = el.querySelector(".polish-box");
+    if (polish && panel) polish.onclick = async () => {
+      const text = box.value.trim();
+      if (!text) { note("Write the corrected answer first, then polish it.", "error"); return; }
+      polish.disabled = true;
+      polish.textContent = "Polishing…";
+      box.focus();                                   // keeps a refresh from redrawing the message meanwhile
+      try {
+        showPolish(panel, box, text, await call(`/support/messages/${el.dataset.id}/polish`, { text }));
+      } catch (e) { note(e.message, "error"); }
+      finally { polish.disabled = false; polish.textContent = "Polish wording"; }
     };
   });
 }

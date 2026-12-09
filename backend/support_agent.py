@@ -1200,6 +1200,71 @@ def messages_after(conversation_id, after_id=0):
                           "text": r["content"], "staff_name": r["staff_name"]} for r in rows]}
 
 
+# ---------------------------------------------------------------------------
+# Polishing a corrected answer: the team writes it, the AI fixes the wording, the facts stay.
+# Corrections become examples the assistant follows, so their spelling and tone matter.
+# ---------------------------------------------------------------------------
+
+POLISH_VERSION = "polish-v1"
+POLISH_INSTRUCTIONS = """You edit a reply that a person on the store's team wrote to a customer.
+Fix spelling, grammar and punctuation, and make it read naturally in this tone: {tone}
+Change the wording only. Keep every fact exactly as written: time limits, amounts, dates, order and part numbers,
+links, names, and what the store will or won't do. Don't add a policy, a step or a promise that isn't in the
+reply, even if you know the store's policy says more, and don't drop one. Keep it about as long as it is, in the
+same language. Reply with the edited text only, without quotes or comments."""
+
+# Facts an edit must leave alone: numbers with their units, links, email addresses.
+_FACT = re.compile(r"https?://\S+|/product\?sku=[\w-]+|[\w.+-]+@[\w-]+\.[\w.-]+|"
+                   r"\$?\d[\d,.]*\s*(?:%|business days?|days?|hours?|weeks?|months?|years?)?", re.I)
+
+
+def fact_changes(before, after):
+    """The facts an edit dropped or added. The person reviewing decides whether that's right."""
+    def facts(text):
+        return {re.sub(r"\s+", " ", m.group(0).lower()).rstrip(".,") for m in _FACT.finditer(text or "")}
+    old, new = facts(before), facts(after)
+    return {"removed": sorted(old - new), "added": sorted(new - old)}
+
+
+def polish_reply(message_id, text):
+    """The team's corrected answer with its spelling, grammar and tone fixed, plus the facts the edit
+    dropped or added. Nothing is saved: the person keeps their version or uses this one."""
+    text = (text or "").strip()
+    if not text:
+        raise ValueError("Write the corrected answer first.")
+    if len(text) > 4000:
+        raise ValueError("Keep it under 4,000 characters.")
+    client = CLIENT_FACTORY()
+    if client is None:
+        raise ValueError("Polishing needs the AI service: set GEMINI_API_KEY or ANTHROPIC_API_KEY.")
+    conn = get_connection()
+    try:
+        message = conn.execute("SELECT conversation_id FROM support_messages WHERE id = ?", (message_id,)).fetchone()
+        if not message:
+            raise ValueError("That message doesn't exist.")
+        asked = conn.execute("SELECT content FROM support_messages WHERE conversation_id = ? AND id < ? "
+                             "AND role = 'customer' ORDER BY id DESC LIMIT 1",
+                             (message["conversation_id"], message_id)).fetchone()
+        settings = get_settings(conn)
+    finally:
+        conn.close()
+    conversation_id = message["conversation_id"]
+    system = POLISH_INSTRUCTIONS.format(tone=settings["tone"])
+    ask = (f"The customer wrote: {asked['content']}\n\n" if asked else "") + f"The team's reply to edit:\n{text}"
+    with tracing.recording(conversation_id, "polish") as trace:      # kept out of the chat metrics
+        trace.set_prompt(POLISH_VERSION, system)
+        _drafting.add(conversation_id)                              # no handoffs from an edit
+        try:
+            polished = _answer(client, system, [], ask, conversation_id, article_fallback=False)
+        finally:
+            _drafting.discard(conversation_id)
+    _store_trace(trace, None, False)
+    if polished == TROUBLE_REPLY:
+        raise ValueError("The AI service didn't answer. Try again in a moment.")
+    polished = polished.strip().strip('"\u201c\u201d').strip()
+    return {"polished": polished, "changed": polished != text, **fact_changes(text, polished)}
+
+
 def staff_reply(conversation_id, text):
     """A person on the team replies into the customer's chat. Replying
     takes the conversation over, so the assistant stays quiet."""
