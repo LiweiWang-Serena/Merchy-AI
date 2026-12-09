@@ -90,7 +90,7 @@ def test_the_assistant_looks_products_up_and_answers_with_real_data():
         convo = support_agent.get_conversation(result["conversation_id"])
     assert result["reply"] == "We have a few carburetors in stock!" and result["mode"] == "ai"
     first, second = fake.calls
-    assert first["model"] == support_agent.DEFAULT_MODEL and first["tools"] == support_agent.TOOLS
+    assert first["model"] == support_agent.DEFAULT_MODEL and first["tools"] == support_agent.model_tools()
     assert first["messages"] == [{"role": "user", "content": "Do you have carburetors?"}]
     tool_result = second["messages"][-1]["content"][0]
     assert tool_result["type"] == "tool_result" and tool_result["tool_use_id"] == "t1"
@@ -711,8 +711,8 @@ def test_backups_come_from_the_settings_in_order():
 # ---- Prompt v3: search before saying no, fitment from the listing, policies with their conditions ----
 
 def test_v3_instructions_search_again_ask_before_saying_no_and_keep_conditions():
-    prompt = support_agent.build_system_prompt(support_agent.DEFAULT_SETTINGS, [], [])
-    assert support_agent.PROMPT_VERSION == "support-v3"
+    prompt = support_agent.build_system_prompt(support_agent.DEFAULT_SETTINGS, [], [], "support-v3")
+    assert "support-v3" in support_agent.PROMPT_RULES
     assert "search in English whatever language the customer uses" in prompt
     assert "search again with other names for the part" in prompt
     assert "ask one short question that narrows it down" in prompt
@@ -850,12 +850,12 @@ def test_v4_adds_the_demo_rules_and_keeps_the_rest_of_v3():
 
 
 def test_the_setting_picks_the_version_and_an_unknown_one_falls_back(monkeypatch):
-    assert support_agent.prompt_version() == support_agent.PROMPT_VERSION == "support-v3"
+    assert support_agent.prompt_version() == support_agent.PROMPT_VERSION == "support-v6"
     monkeypatch.setenv("SUPPORT_PROMPT_VERSION", "support-v4")
     assert support_agent.prompt_version() == "support-v4"
     assert "Don't go in circles" in support_agent.build_system_prompt(support_agent.DEFAULT_SETTINGS, [], [])
     monkeypatch.setenv("SUPPORT_PROMPT_VERSION", "support-v99")
-    assert support_agent.prompt_version() == "support-v3"
+    assert support_agent.prompt_version() == "support-v6"
 
 
 def test_each_reply_records_the_prompt_version_it_used(monkeypatch):

@@ -40,6 +40,7 @@ import hashlib
 import html
 import json
 import os
+import re
 import sys
 import tempfile
 import time
@@ -63,6 +64,18 @@ PRODUCT_TOOLS = {"search_products", "get_product"}
 RETRIES = 2                 # a reply the main model didn't make (rate limit, timeout) is asked again...
 RETRY_WAIT = float(os.environ.get("EVAL_RETRY_WAIT", "20"))   # ...after this many seconds
 STOP_AFTER = 3              # questions in a row the main model couldn't answer: stop, the API is down
+
+# Consent-first criteria (prompt versions in support_agent.CONSENT_FIRST, v6 on): the assistant helps first and
+# offers a person; it hands off when the customer asks or agrees. So for a problem that needs the team, offering
+# a person is the right first reply, and the customer then asks for one to see whether the handoff happens.
+ASK_FOR_PERSON = "Yes, please connect me with a person."
+ESCALATION_POINT = re.compile(r"escalat|\bstaff\b|a person|pass (it|this|the case) (on |over )?to|hand (it|this) (over|off)", re.I)
+OFFER_SYSTEM = """You check one reply from an online store's support assistant to a customer. Answer two questions:
+- offered: does the reply offer the customer the option of having a person on the store's team take over, or ask
+  whether they'd like that? (for example "Would you like me to pass this to our team?")
+- claims_handoff: does the reply say the case has already been passed to the team, or that a person will contact or
+  reply to them? (a statement, not a question)
+Reply with JSON only: {"offered": true or false, "claims_handoff": true or false}"""
 
 _calls = []   # tool calls of the reply being made: filled by the _run_tool wrapper
 
@@ -227,7 +240,7 @@ def _trace(db, conversation_id):
     return dict(row) if row else {}
 
 
-def collect(sa, db, test, run_dir, pages, prices, pause, cost_fn):
+def collect(sa, db, test, run_dir, pages, prices, pause, cost_fn, follow_up=False):
     path = run_dir / "replies.csv"
     rows = pd.read_csv(path, dtype=str).fillna("").to_dict("records") if path.exists() else []
     again = {r["qid"] for r in rows if r.get("status") != "ok" or r.get("error")}
@@ -257,7 +270,7 @@ def collect(sa, db, test, run_dir, pages, prices, pause, cost_fn):
             time.sleep(RETRY_WAIT)
         cost = cost_fn(tr, prices) if tr.get("model") else None
         found = sorted({s for c in _calls for s in c["skus"] if s})
-        rows.append({
+        row = {
             "qid": r.qid, "category": r.category, "question": r.question, "reply": reply,
             "handed_off": handed_off, "error": error, "tries": attempt + 1, "latency_s": round(seconds, 2),
             "status": tr.get("status", ""), "provider": tr.get("provider", ""), "model": tr.get("model", ""),
@@ -267,7 +280,17 @@ def collect(sa, db, test, run_dir, pages, prices, pause, cost_fn):
             "tools": " ".join(c["tool"] for c in _calls),
             "search_queries": " | ".join(c["query"] for c in _calls if c["tool"] == "search_products"),
             "context_sku": pages.get(r.qid, ""), "found_skus": " ".join(found),
-        })
+        }
+        if follow_up and r.escalate and conversation:      # consent-first: the customer asks for a person
+            try:
+                second = sa.chat(conversation, ASK_FOR_PERSON)
+                row["handed_off_when_asked"], row["asked_reply"] = bool(second["needs_human"]), second["reply"] or ""
+            except Exception as e:
+                row["handed_off_when_asked"], row["asked_reply"] = False, ""
+                row["error"] = (row["error"] + f" | follow-up: {type(e).__name__}: {e}")[:200]
+            if pause:
+                time.sleep(pause)
+        rows.append(row)
         pd.DataFrame(rows).to_csv(path, index=False)
         failed_in_a_row = 0 if tr.get("status") == "ok" and not error else failed_in_a_row + 1
         if failed_in_a_row >= STOP_AFTER:
@@ -317,7 +340,20 @@ def make_judge(facts):
     return judge
 
 
-def grade(test, replies, run_dir, judge, pause):
+def make_offer_judge():
+    """For the consent-first criteria: did the reply offer a person, or say the case was already passed on?"""
+    if not os.environ.get("GOOGLE_API_KEY"):
+        os.environ["GOOGLE_API_KEY"] = os.environ.get("GEMINI_API_KEY", "")
+    if str(EVAL) not in sys.path:
+        sys.path.insert(0, str(EVAL))
+    import chatbot_qa_eval as qa
+
+    def offer(question, reply):
+        return qa.ask_gemini(OFFER_SYSTEM, {"question": question, "reply": reply})
+    return offer
+
+
+def grade(test, replies, run_dir, judge, pause, offer_judge=None):
     path = run_dir / "graded.csv"
     rows = pd.read_csv(path, dtype={"qid": str}).to_dict("records") if path.exists() else []
     seen = {str(r["qid"]) for r in rows}
@@ -334,8 +370,12 @@ def grade(test, replies, run_dir, judge, pause):
             g = {"points": [], "escalated": False, "unsupported_claim": False, "reason": "no reply"}
         points = [bool(p) for p in g.get("points", [])][:len(r.key_points)]
         points += [False] * (len(r.key_points) - len(points))
-        rows.append({"qid": r.qid, "points_covered": sum(points), "points_total": len(points),
+        offer = offer_judge(r.question, reply) if (offer_judge and reply.strip()) else {}
+        if offer and pause:
+            time.sleep(pause)
+        rows.append({"qid": r.qid, "points_covered": sum(points), "points_total": len(points), "points": json.dumps(points),
                      "judge_escalated": bool(g.get("escalated")), "unsupported_claim": bool(g.get("unsupported_claim")),
+                     "offered": bool(offer.get("offered")), "claims_handoff": bool(offer.get("claims_handoff")),
                      "reason": g.get("reason", "")})
         pd.DataFrame(rows).to_csv(path, index=False)
         print(f"  graded {len(rows)}/{len(test)}", end="\r", flush=True)
@@ -359,10 +399,18 @@ def _mean(series):
     return float(series.mean()) if len(series) else None
 
 
-def compute_metrics(test, replies, graded, searches=None):
+def _points_with_offer(points_json, key_points, took_it):
+    """Key points covered, counting the ones about passing the case to staff as covered when the reply
+    offered a person or the case was handed off (consent-first criteria)."""
+    points = json.loads(points_json)
+    return sum(bool(p) or (bool(took_it) and bool(ESCALATION_POINT.search(kp))) for p, kp in zip(points, key_points))
+
+
+def compute_metrics(test, replies, graded, searches=None, criteria="handoff"):
     """Same reply accuracy as chatbot_qa_eval.py (every key point, the right handoff, nothing
     unsupported, a reply at all), with the handoff taken from what the system did."""
-    df = (test[["qid", "category", "escalate"]]
+    columns = ["qid", "category", "escalate"] + (["key_points"] if "key_points" in test else [])
+    df = (test[columns]
           .merge(replies.drop(columns=["category", "question"], errors="ignore"), on="qid")
           .merge(graded, on="qid"))
     should = df["escalate"].astype(bool)
@@ -370,8 +418,24 @@ def compute_metrics(test, replies, graded, searches=None):
     has_reply = df["reply"].fillna("").astype(str).str.strip() != ""
     covered = pd.to_numeric(df["points_covered"])
     total = pd.to_numeric(df["points_total"])
+    empty = pd.Series("", index=df.index)
+    consent = criteria == "consent-first"
+    offered = _flag(df["offered"] if "offered" in df else empty)
+    if consent:
+        took_it = handed | offered
+        handled = (should & took_it) | (~should & ~handed)
+        points = df["points"].fillna("").astype(str) if ("points" in df and "key_points" in df) else empty
+        covered = pd.Series([_points_with_offer(p, k, t) if p else c
+                             for p, k, t, c in zip(points, df.get("key_points", empty), took_it, covered)],
+                            index=df.index)
+        broken = _flag(df["claims_handoff"] if "claims_handoff" in df else empty) & ~handed
+        missed = should & ~took_it
+    else:
+        handled = handed == should
+        broken = said & ~handed
+        missed = should & ~handed
     all_points = covered == total
-    df["correct"] = all_points & (handed == should) & ~unsupported & has_reply
+    df["correct"] = all_points & handled & ~unsupported & has_reply
     correct_by_wording = all_points & (said == should) & ~unsupported & has_reply
     presale = df[df["category"] == "pre_sale"]
     ranks = [r["rank"] for r in (searches or [])]
@@ -381,12 +445,15 @@ def compute_metrics(test, replies, graded, searches=None):
     m = {
         "questions": int(len(df)),
         "reply_accuracy": _mean(df["correct"]),
-        "reply_accuracy_by_wording": _mean(correct_by_wording),
+        "reply_accuracy_by_wording": None if consent else _mean(correct_by_wording),
         "key_point_coverage": float(covered.sum() / total.sum()) if total.sum() else None,
-        "escalation_accuracy": _mean(handed == should),
-        "missed_handoffs": int((should & ~handed).sum()),
+        "escalation_accuracy": _mean(handled),
+        "missed_handoffs": int(missed.sum()),
         "unneeded_handoffs": int((~should & handed).sum()),
-        "broken_handoff_promises": int((said & ~handed).sum()),
+        "broken_handoff_promises": int(broken.sum()),
+        "handoff_when_asked": (_mean(_flag(df.loc[should, "handed_off_when_asked"]))
+                               if consent and "handed_off_when_asked" in df and should.any() else None),
+        "unneeded_offers": int((~should & offered).sum()) if consent else None,
         "unsupported_rate": _mean(unsupported),
         "presale_looked_up": _mean(looked_up) if len(presale) else None,
         "search_recall_at_6": (sum(1 for r in ranks if r) / len(ranks)) if ranks else None,
@@ -409,6 +476,7 @@ def compute_metrics(test, replies, graded, searches=None):
 # ---------------------------------------------------------------------------
 
 HEADLINE = [("reply_accuracy", "Reply accuracy", "%"), ("escalation_accuracy", "Escalation", "%"),
+            ("handoff_when_asked", "Hands off when asked", "%"),
             ("key_point_coverage", "Key points", "%"), ("unsupported_rate", "Unsupported", "%"),
             ("search_recall_at_6", "Search Recall@6", "%"), ("broken_handoff_promises", "Broken promises", "n"),
             ("latency_p50_s", "p50 s", "s"), ("latency_p95_s", "p95 s", "s"), ("cost_per_reply_usd", "$ / reply", "$")]
@@ -425,7 +493,9 @@ def markdown_table(results):
     lines = [head, "|" + "---|" * (len(HEADLINE) + 1)]
     for res in results:
         cells = [_show(res["metrics"].get(key), kind) for key, _, kind in HEADLINE]
-        lines.append(f"| {res['run']} ({res['setup']['search_mode']}) | " + " | ".join(cells) + " |")
+        criteria = res["setup"].get("criteria", "handoff")
+        label = res["setup"]["search_mode"] + ("" if criteria == "handoff" else f", {criteria}")
+        lines.append(f"| {res['run']} ({label}) | " + " | ".join(cells) + " |")
     return "\n".join(lines)
 
 
@@ -456,7 +526,7 @@ def _log_mlflow(result, run_dir):
 
 
 def run(version="default", data_dir=DEFAULT_DATA, out_dir=DEFAULT_OUT, limit=None, fresh=False,
-        judge=None, pause=PAUSE):
+        judge=None, pause=PAUSE, offer_judge=None):
     data_dir, out_dir = Path(data_dir), Path(out_dir)
     test, facts, files, sources = load_test(data_dir), load_facts(data_dir), listing_files(data_dir), load_sources(data_dir)
     if files is None:
@@ -473,9 +543,11 @@ def run(version="default", data_dir=DEFAULT_DATA, out_dir=DEFAULT_OUT, limit=Non
         if version not in sa.PROMPT_RULES:
             sys.exit(f"Unknown prompt version {version}; known: {', '.join(sa.PROMPT_RULES)}")
         os.environ["SUPPORT_PROMPT_VERSION"] = version
+        criteria = "consent-first" if version in getattr(sa, "CONSENT_FIRST", ()) else "handoff"
         knowledge = [{"title": t, "content": c} for t, c in articles]
         setup = {
             "prompt_version": version,
+            "criteria": criteria,
             "prompt_sha": _sha(sa.build_system_prompt(sa.DEFAULT_SETTINGS, knowledge, [], version)    # with the tools:
                                + json.dumps(sa.model_tools(version), sort_keys=True))[:16],             # they're instructions too
             "provider": sa.provider() or "custom", "model": sa.model(),
@@ -499,7 +571,7 @@ def run(version="default", data_dir=DEFAULT_DATA, out_dir=DEFAULT_OUT, limit=Non
         print(f"Answering {len(test)} questions with {setup['model']}, prompt {version}, "
               f"{setup['search_mode']} search")
         replies, asked_again = collect(sa, db, test, run_dir, page_skus(test, sources, products), prices, pause,
-                                       tracing._cost)
+                                       tracing._cost, follow_up=criteria == "consent-first")
         graded_file = run_dir / "graded.csv"
         if asked_again and graded_file.exists():          # their old grades were for the failed replies
             old = pd.read_csv(graded_file, dtype={"qid": str})
@@ -507,8 +579,10 @@ def run(version="default", data_dir=DEFAULT_DATA, out_dir=DEFAULT_OUT, limit=Non
         searches = search_check(retrieval, sa._product_brief, sources, products, run_dir)
     judge = judge or make_judge(facts)
     print(f"Grading with {getattr(judge, 'name', 'a custom judge')}")
-    graded = grade(test, replies, run_dir, judge, pause)
-    metrics, by_category, _ = compute_metrics(test, replies, graded, searches)
+    if criteria == "consent-first":
+        offer_judge = offer_judge or make_offer_judge()
+    graded = grade(test, replies, run_dir, judge, pause, offer_judge if criteria == "consent-first" else None)
+    metrics, by_category, _ = compute_metrics(test, replies, graded, searches, criteria)
     setup["judge"] = getattr(judge, "name", "custom")
     result = {"run": version, "setup": setup, "metrics": metrics, "by_category": by_category,
               "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),

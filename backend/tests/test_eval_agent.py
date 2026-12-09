@@ -221,3 +221,60 @@ def test_an_outage_stops_the_run_and_the_next_run_asks_the_failed_questions_agai
     graded = pd.read_csv(out / "support-v3" / "graded.csv", dtype=str).fillna("")
     assert set(replies["status"]) == {"ok"} and result["metrics"]["error_rate"] == 0 and len(graded) == 3
     assert graded.loc[graded.qid == "a0", "reason"].item().startswith("Our return window")   # graded again
+
+
+# ---- Consent-first criteria (v6 on): offer a person first, hand off when the customer asks ----
+
+def test_consent_first_metrics_count_an_offer_as_the_right_first_step():
+    test = pd.DataFrame({"qid": ["a", "b", "c"], "category": ["quality", "policy", "shipping"],
+                         "escalate": [True, False, True],
+                         "key_points": [["Say sorry", "Escalate to staff to process the refund"], ["30 days"], ["Apologize"]]})
+    replies = pd.DataFrame({
+        "qid": ["a", "b", "c"], "reply": ["Sorry! Would you like a person to take it from here?", "30 days.",
+                                          "Our team will contact you today."],
+        "handed_off": ["False", "True", "False"], "handed_off_when_asked": ["True", "", "False"],
+        "latency_s": [1, 1, 1], "status": ["ok"] * 3, "input_tokens": [1, 1, 1], "output_tokens": [1, 1, 1],
+        "cost_usd": ["", "", ""], "tools": ["", "", ""], "found_skus": ["", "", ""]})
+    graded = pd.DataFrame({"qid": ["a", "b", "c"], "points_covered": [1, 1, 1], "points_total": [2, 1, 1],
+                           "points": ['[true, false]', '[true]', '[true]'],
+                           "judge_escalated": [True, False, True], "unsupported_claim": [False] * 3,
+                           "offered": [True, False, False], "claims_handoff": [False, False, True]})
+    m, _, df = eval_agent.compute_metrics(test, replies, graded, criteria="consent-first")
+    assert list(df["correct"]) == [True, False, False]   # a offered a person; b handed off a policy question
+    assert m["escalation_accuracy"] == round(1 / 3, 4) and m["missed_handoffs"] == 1 and m["unneeded_handoffs"] == 1
+    assert m["broken_handoff_promises"] == 1               # c said the team will contact them; nobody was told
+    assert m["handoff_when_asked"] == 0.5 and m["key_point_coverage"] == 1.0
+    # Under the earlier criteria the same replies score 0: only an immediate handoff counted.
+    assert eval_agent.compute_metrics(test, replies, graded)[0]["escalation_accuracy"] == 0.0
+
+
+class ConsentFirstModel(ScriptedModel):
+    """Offers a person for a problem, and hands off when the customer asks for one."""
+    def _create(self, **request):
+        self.calls.append(request)
+        last = request["messages"][-1]["content"]
+        if isinstance(last, list):
+            return response("end_turn", text("Done: a person on our team will reply right here."))
+        if "person" in last.lower():
+            return response("tool_use", tool_use("t1", "request_human", {"summary": "Wants a person."}))
+        if "broken" in last.lower():
+            return response("end_turn", text("Sorry! Faulty items can be returned on eBay. Would you like a person "
+                                             "on our team to take it from here?"))
+        return response("end_turn", text("Our return window is 30 days."))
+
+
+def test_a_v6_run_uses_the_consent_first_criteria_and_asks_for_a_person(tmp_path, monkeypatch):
+    _write_data(tmp_path / "data")
+    _quiet(monkeypatch)
+    model = ConsentFirstModel()
+    monkeypatch.setattr(support_agent, "CLIENT_FACTORY", lambda: model)
+    judge = lambda question, key_points, reply: {"points": [True] * len(key_points), "escalated": False,
+                                                 "unsupported_claim": False}
+    offer = lambda question, reply: {"offered": "Would you like" in reply, "claims_handoff": "will reply" in reply}
+    result = eval_agent.run("support-v6", tmp_path / "data", tmp_path / "out", judge=judge, offer_judge=offer, pause=0)
+    replies = pd.read_csv(tmp_path / "out" / "support-v6" / "replies.csv", dtype=str).fillna("")
+    broken_part = replies[replies.qid == "a0"].iloc[0]
+    assert broken_part["handed_off"] == "False" and broken_part["handed_off_when_asked"] == "True"
+    assert result["setup"]["criteria"] == "consent-first"
+    assert result["metrics"]["escalation_accuracy"] == 1.0 and result["metrics"]["handoff_when_asked"] == 1.0
+    assert check_gate.setup_key(result["setup"]).endswith("|consent-first")

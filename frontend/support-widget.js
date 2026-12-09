@@ -19,17 +19,25 @@
     .sw-launch { position: fixed; right: 20px; bottom: 20px; z-index: 60; background: #000; color: #fff;
       border: 0; border-radius: 22px; padding: 12px 18px; font: 600 14px 'Inter', sans-serif; cursor: pointer;
       box-shadow: 0 4px 14px rgba(0,0,0,.18); }
-    .sw-panel { position: fixed; right: 20px; bottom: 20px; z-index: 61; width: 360px; max-width: calc(100vw - 24px);
-      height: 520px; max-height: calc(100vh - 40px); display: flex; flex-direction: column; background: #fff;
+    .sw-panel { position: fixed; right: 20px; bottom: 20px; z-index: 61; width: 420px; max-width: calc(100vw - 24px);
+      height: 620px; max-height: calc(100vh - 40px); display: flex; flex-direction: column; background: #fff;
       border: 1px solid #dddddb; border-radius: 10px; box-shadow: 0 10px 34px rgba(0,0,0,.16);
       font: 14px/1.5 'Inter', sans-serif; color: #000; }
     .sw-panel[hidden], .sw-launch[hidden] { display: none; }
+    .sw-panel.sw-large { width: 780px; height: calc(100vh - 40px); font-size: 16.5px; }
+    .sw-panel.sw-large .sw-title { font-size: 17px; }
+    .sw-panel.sw-large .sw-note, .sw-panel.sw-large .sw-msg.system, .sw-panel.sw-large .sw-msg.notice { font-size: 14px; }
+    .sw-panel.sw-large .sw-who { font-size: 12.5px; }
+    .sw-panel.sw-large input { font-size: 16px; }
     .sw-head { padding: 14px 16px 10px; border-bottom: 1px solid #ececea; }
     .sw-title { display: flex; align-items: center; gap: 8px; font-weight: 600; font-size: 15px; }
     .sw-new { margin-left: 4px; font: inherit; font-size: 12px; font-weight: 500; padding: 2px 8px; border-radius: 6px; border: 1px solid currentColor; background: transparent; color: inherit; cursor: pointer; opacity: .85; }
     .sw-new:hover { opacity: 1; }
     .sw-tag { font: 600 11px 'Inter', sans-serif; border: 1px solid #000; border-radius: 3px; padding: 1px 6px; }
-    .sw-close { margin-left: auto; background: none; border: 0; font-size: 22px; line-height: 1; cursor: pointer; color: #5c5c5c; }
+    .sw-size { margin-left: auto; display: inline-flex; align-items: center; padding: 4px; background: none; border: 0;
+               cursor: pointer; color: #5c5c5c; }
+    .sw-size:hover, .sw-close:hover { color: #000; }
+    .sw-close { margin-left: 4px; background: none; border: 0; font-size: 22px; line-height: 1; cursor: pointer; color: #5c5c5c; }
     .sw-note { color: #5c5c5c; font-size: 12.5px; margin-top: 3px; }
     .sw-log { flex: 1; overflow-y: auto; padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; }
     .sw-msg { max-width: 85%; padding: 9px 12px; border-radius: 10px; white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -72,6 +80,7 @@
   panel.innerHTML = `
     <div class="sw-head">
       <div class="sw-title"><span class="sw-name">Store assistant</span><span class="sw-tag">AI</span><button type="button" class="sw-new" title="Start a new conversation">New chat</button>
+        <button class="sw-size" type="button"></button>
         <button class="sw-close" type="button" aria-label="Close chat">&times;</button></div>
       <div class="sw-note">You're chatting with an AI assistant. Ask for a person anytime.</div>
     </div>
@@ -180,6 +189,12 @@
     if (m.role === "assistant" && m.id) addFeedback(m);    // AI answers only, not the greeting
   }
 
+  // Already in the chat? A reply can arrive twice: in the answer to the message and in a poll that
+  // ran while the assistant was still writing it.
+  function known(id) {
+    return Boolean(id) && saved.messages.some((m) => m.id === id);
+  }
+
   function remember(m) {
     saved.messages.push(m);
     if (m.id) saved.lastId = Math.max(saved.lastId || 0, m.id);
@@ -210,12 +225,14 @@
   }
 
   async function poll() {
+    if (busy) { schedulePoll(); return; }      // a message is on its way; its answer will bring the news
     try {
       const res = await fetch(`/api/support/chat/${encodeURIComponent(saved.id)}/messages?after=${saved.lastId || 0}`);
       if (res.ok) {
         const data = await res.json();
         let news = false;
         for (const m of data.messages) {
+          if (known(m.id)) continue;
           const msg = { id: m.id, role: m.role, text: m.text, staff_name: m.staff_name };
           remember(msg);
           if (m.role !== "customer") { show(msg); news = news || m.role === "staff"; }
@@ -245,12 +262,13 @@
         body: JSON.stringify({ conversation_id: saved.id, message: text,
           context_sku: location.pathname === "/product" ? new URLSearchParams(location.search).get("sku") : null }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => null);     // an error page from the server isn't JSON
       typing.remove();
-      if (!res.ok) throw new Error(data.error || "Something went wrong. Please try again.");
+      if (!res.ok || !data) throw new Error((data && data.error) ||
+                                            "Sorry, something went wrong on our side. Please try again in a moment.");
       saved.id = data.conversation_id;
-      remember({ id: data.customer_message_id, role: "customer", text });
-      if (data.reply) {
+      if (!known(data.customer_message_id)) remember({ id: data.customer_message_id, role: "customer", text });
+      if (data.reply && !known(data.message_id)) {
         const reply = { id: data.message_id, role: "assistant", text: data.reply };
         remember(reply);
         show(reply);
@@ -280,6 +298,20 @@
 
   launch.onclick = () => setOpen(true);
   panel.querySelector(".sw-close").onclick = () => setOpen(false);
+  // Bigger or smaller chat window, remembered in this tab (New chat keeps it too).
+  const sizeButton = panel.querySelector(".sw-size");
+  const icon = d => `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+    stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${d}"/></svg>`;
+  function applySize() {
+    const label = saved.large ? "Make the chat smaller" : "Make the chat bigger";
+    panel.classList.toggle("sw-large", Boolean(saved.large));
+    sizeButton.innerHTML = saved.large ? icon("M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7")
+                                       : icon("M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7");
+    sizeButton.setAttribute("aria-label", label);
+    sizeButton.title = label;
+  }
+  sizeButton.onclick = () => { saved.large = !saved.large; persist(); applySize(); };
+  applySize();
   send.onclick = () => ask(input.value);
   input.onkeydown = e => { if (e.key === "Enter") ask(input.value); };
   panel.querySelector(".sw-human").onclick = () => ask("I'd like to talk to a person, please.");
@@ -287,7 +319,7 @@
   const newChat = document.querySelector(".sw-new");
   if (newChat) newChat.addEventListener("click", (e) => {
     e.stopPropagation();
-    sessionStorage.setItem(STORE_KEY, JSON.stringify({ messages: [], open: true }));
+    sessionStorage.setItem(STORE_KEY, JSON.stringify({ messages: [], open: true, large: Boolean(saved.large) }));
     location.reload();
   });
   if (saved.open) setOpen(true);

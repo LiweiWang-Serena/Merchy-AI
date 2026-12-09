@@ -70,7 +70,7 @@ WAITING_NOTE = ("\n\nThis conversation has already been passed to a person on th
 HUMAN_NOTICE = ("A person from our team will reply here. You can keep typing; "
                 "they'll see everything you write.")
 FMT = "%Y-%m-%d %H:%M:%S"
-PROMPT_VERSION = "support-v3"                 # the instructions the site uses; see PROMPT_RULES below
+PROMPT_VERSION = "support-v6"                 # the instructions the site uses; see PROMPT_RULES below
 RETRY_DELAY_SECONDS = 0.5                     # one retry after a temporary error (rate limit, 5xx, timeout)
 TRANSIENT_STATUS = {408, 429, 500, 502, 503, 504}
 BREAKER_THRESHOLD = 3                         # failures in a row before a model is skipped...

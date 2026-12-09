@@ -25,13 +25,15 @@ RULES = {                                  # metric: (which way is better, large
     "escalation_accuracy": ("higher", 0.07),
     "unsupported_rate": ("lower", 0.03),
     "search_recall_at_6": ("higher", 0.10),
+    "handoff_when_asked": ("higher", 0.10),
 }
 LIMITS = {"error_rate": 0.05}              # ceilings whatever the baseline: above this, the run itself is broken
 
 
 def setup_key(setup):
+    criteria = setup.get("criteria", "handoff")         # saved baselines from before the criteria keep their keys
     return (f"{setup['search_mode']}|test {setup['test_sha'][:12]}|facts {setup['facts_sha'][:12]}"
-            f"|listings {setup.get('listings_sha', 'none')[:12]}")
+            f"|listings {setup.get('listings_sha', 'none')[:12]}" + ("" if criteria == "handoff" else f"|{criteria}"))
 
 
 def check(result, baseline):
