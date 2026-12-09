@@ -1,0 +1,78 @@
+name: eval
+
+# Grades the live support agent on the test set and fails when it got worse than the baseline
+# (backend/eval/check_gate.py). Runs when the assistant's code, instructions or evaluation change,
+# and on demand from the Actions tab, where you can pick a prompt version to try.
+# Needs the GEMINI_API_KEY repository secret; without it the job says so and passes.
+
+on:
+  workflow_dispatch:
+    inputs:
+      prompt:
+        description: "Prompt version (empty: the one the site uses)"
+        required: false
+        default: ""
+  pull_request:
+    paths:
+      - backend/support_agent.py
+      - backend/retrieval.py
+      - backend/storefront.py
+      - backend/escalation.py
+      - backend/tracing.py
+      - backend/eval/**
+      - .github/workflows/eval.yml
+  push:
+    branches: [main]
+    paths:
+      - backend/support_agent.py
+      - backend/retrieval.py
+      - backend/storefront.py
+      - backend/escalation.py
+      - backend/tracing.py
+      - backend/eval/**
+      - .github/workflows/eval.yml
+
+concurrency:
+  group: eval-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  agent:
+    name: support agent eval
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      GOOGLE_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      SUPPORT_PROVIDER: gemini
+      MODEL_PRICES: gemini-3.5-flash-lite:0.30/2.50,gemini-3.1-flash-lite:0.25/1.50
+      EVAL_PAUSE: "4"
+      PROMPT: ${{ github.event.inputs.prompt || 'default' }}
+    steps:
+      - name: Check for the API key
+        if: env.GEMINI_API_KEY == ''
+        run: echo "::notice::Add the GEMINI_API_KEY repository secret to run the agent evaluation. Skipping."
+      - uses: actions/checkout@v4
+        if: env.GEMINI_API_KEY != ''
+      - uses: actions/setup-python@v5
+        if: env.GEMINI_API_KEY != ''
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+      - if: env.GEMINI_API_KEY != ''
+        run: pip install -r backend/requirements.txt
+      - name: Answer and grade the test set
+        if: env.GEMINI_API_KEY != ''
+        working-directory: backend
+        run: python eval/eval_agent.py run --prompt "$PROMPT"
+      - name: Compare with the baseline
+        if: env.GEMINI_API_KEY != ''
+        working-directory: backend
+        run: python eval/check_gate.py eval/out/*/metrics.json
+      - uses: actions/upload-artifact@v4
+        if: always() && env.GEMINI_API_KEY != ''
+        with:
+          name: agent-eval
+          path: backend/eval/out/
+          if-no-files-found: ignore

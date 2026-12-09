@@ -9,6 +9,8 @@ __pycache__/
 frontend-react/node_modules/
 frontend-react/dist/
 backend/data/
+# Evaluation runs (replies, grades, metrics): CI keeps them as workflow artifacts
+backend/eval/out/
 
 # Local leftovers: patch-script backups, checks, course PDFs
 *.before-*

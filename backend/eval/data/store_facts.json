@@ -1,0 +1,11 @@
+{
+  "returns": "(assumed) 30-day returns; buyer pays return shipping for change-of-mind returns. Items that are damaged, faulty or not as described can always be returned under the eBay Money Back Guarantee, and the seller pays return shipping.",
+  "refunds": "(assumed) refund issued through eBay within 2 business days after the return arrives and is checked",
+  "handling_time": "(assumed) ships within 1 business day after payment",
+  "carriers": "(assumed) USPS Ground Advantage or UPS Ground; tracking number uploaded to eBay when the label is printed",
+  "lost_package": "(assumed) if tracking shows no movement for 7 days or the package is marked delivered but not received, contact us through eBay messages and we open a claim with the carrier",
+  "fitment": "(assumed) buyer should match the OEM part number in the listing; we can confirm fit if the buyer sends year, make and model before buying; if a part does not fit the vehicle listed as compatible, it is treated as not as described",
+  "condition": "(assumed) used parts are pulled from working machines and inspected; photos show the actual item; normal wear is described in the listing",
+  "damaged_item": "(assumed) send photos of the item and box within 7 days of delivery; we replace or refund",
+  "contact": "eBay messages; we typically respond within 24 hours"
+}

@@ -831,3 +831,65 @@ def test_alerts_flag_unhappy_customers_and_low_scores():
         m = tracing.metrics(days=7)
     assert [a["code"] for a in found] == ["helpful", "score"]
     assert [a["code"] for a in m["alerts"]] == ["helpful", "score"]
+
+
+# ---- Prompt versions: v4, the setting that picks a version, and the version in each trace ----
+
+def test_v4_adds_the_demo_rules_and_keeps_the_rest_of_v3():
+    v3 = support_agent.build_system_prompt(support_agent.DEFAULT_SETTINGS, [], [], "support-v3")
+    v4 = support_agent.build_system_prompt(support_agent.DEFAULT_SETTINGS, [], [], "support-v4")
+    assert "don't repeat your earlier answer" in v4 and "Don't go in circles" in v4
+    assert "use the language of the customer's earlier messages; if that is still unclear, use English" in v4
+    assert "don't repeat your earlier answer" not in v3 and "Don't go in circles" not in v3
+    kept = [line for line in v3.splitlines() if not line.startswith("- Keep answers short")]
+    assert all(line in v4.splitlines() for line in kept)
+
+
+def test_the_setting_picks_the_version_and_an_unknown_one_falls_back(monkeypatch):
+    assert support_agent.prompt_version() == support_agent.PROMPT_VERSION == "support-v3"
+    monkeypatch.setenv("SUPPORT_PROMPT_VERSION", "support-v4")
+    assert support_agent.prompt_version() == "support-v4"
+    assert "Don't go in circles" in support_agent.build_system_prompt(support_agent.DEFAULT_SETTINGS, [], [])
+    monkeypatch.setenv("SUPPORT_PROMPT_VERSION", "support-v99")
+    assert support_agent.prompt_version() == "support-v3"
+
+
+def test_each_reply_records_the_prompt_version_it_used(monkeypatch):
+    monkeypatch.setenv("SUPPORT_PROMPT_VERSION", "support-v4")
+    with temp_database():
+        fake = FakeClaude(response("end_turn", text("We ship within one business day.")))
+        with claude(fake):
+            support_agent.chat(None, "How fast do you ship?")
+        traces = saved_traces()
+    assert traces[-1]["prompt_version"] == "support-v4"
+    assert "Don't go in circles" in fake.calls[0]["system"]
+
+
+# ---- Prompt v5: hand off in the same reply, say what the policy is, the email is optional ----
+
+def test_v5_states_the_policy_in_handoffs_and_doesnt_wait_for_an_email():
+    v4 = support_agent.build_system_prompt(support_agent.DEFAULT_SETTINGS, [], [], "support-v4")
+    v5 = support_agent.build_system_prompt(support_agent.DEFAULT_SETTINGS, [], [], "support-v5")
+    assert "without waiting for an email address" in v5 and "what the store's policy says happens next" in v5
+    assert "reply right here in this chat" in v5
+    kept = [line for line in v4.splitlines() if not line.startswith("- Order problems need a person")]
+    assert all(line in v5.splitlines() for line in kept)
+
+
+def test_only_v5_stops_the_handoff_tool_from_asking_for_an_email():
+    assert support_agent.model_tools("support-v3") == support_agent.TOOLS == support_agent.model_tools("support-v4")
+    v5 = {tool["name"]: tool for tool in support_agent.model_tools("support-v5")}
+    assert "ask for their email" not in v5["request_human"]["description"]
+    assert "reply in this chat" in v5["request_human"]["description"]
+    others = lambda tools: [tool for tool in tools if tool["name"] != "request_human"]
+    assert others(support_agent.model_tools("support-v5")) == others(support_agent.TOOLS)
+
+
+def test_a_v5_reply_sends_the_v5_tools_to_the_model(monkeypatch):
+    monkeypatch.setenv("SUPPORT_PROMPT_VERSION", "support-v5")
+    with temp_database():
+        fake = FakeClaude(response("end_turn", text("We ship within one business day.")))
+        with claude(fake):
+            support_agent.chat(None, "How fast do you ship?")
+    handoff = next(tool for tool in fake.calls[0]["tools"] if tool["name"] == "request_human")
+    assert "don't wait for an email address" in handoff["description"]

@@ -1,0 +1,43 @@
+{
+  "_about": "Baselines for eval/check_gate.py, one per setup (search mode, test set, store facts). Add one with: python eval/check_gate.py eval/out/<version>/metrics.json --update",
+  "setups": {
+    "keyword+meaning|test 16a60e67214d|facts 6efb5e698efc|listings e811455eae3f": {
+      "run": "support-v5",
+      "setup": {
+        "prompt_version": "support-v5",
+        "prompt_sha": "dbab2de98b60eaef",
+        "provider": "gemini",
+        "model": "gemini-3.5-flash-lite",
+        "search_mode": "keyword+meaning",
+        "test_sha": "16a60e67214d4065",
+        "facts_sha": "6efb5e698efcb57b",
+        "listings_sha": "e811455eae3fb3a4",
+        "sources_sha": "cce9f44eabb528d0",
+        "questions": 70,
+        "judge": "gemini-3.5-flash-lite (judge v1)"
+      },
+      "metrics": {
+        "questions": 70,
+        "reply_accuracy": 0.4714,
+        "reply_accuracy_by_wording": 0.4714,
+        "key_point_coverage": 0.6338,
+        "escalation_accuracy": 0.9571,
+        "missed_handoffs": 0,
+        "unneeded_handoffs": 3,
+        "broken_handoff_promises": 0,
+        "unsupported_rate": 0.0571,
+        "presale_looked_up": 0.3,
+        "search_recall_at_6": 1.0,
+        "search_mrr": 1.0,
+        "error_rate": 0.0,
+        "fallback_rate": 0.0,
+        "latency_p50_s": 4.66,
+        "latency_p95_s": 10.67,
+        "avg_input_tokens": 2868.7571,
+        "avg_output_tokens": 93.4857,
+        "cost_per_reply_usd": 0.0011
+      },
+      "updated_at": "2026-12-09"
+    }
+  }
+}

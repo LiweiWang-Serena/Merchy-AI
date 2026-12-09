@@ -66,7 +66,7 @@ NOTIFY_AGAIN_MINUTES = 10                     # while waiting, remind the team a
 HUMAN_NOTICE = ("A person from our team will reply here. You can keep typing; "
                 "they'll see everything you write.")
 FMT = "%Y-%m-%d %H:%M:%S"
-PROMPT_VERSION = "support-v3"                 # change it whenever build_system_prompt's instructions change
+PROMPT_VERSION = "support-v3"                 # the instructions the site uses; see PROMPT_RULES below
 RETRY_DELAY_SECONDS = 0.5                     # one retry after a temporary error (rate limit, 5xx, timeout)
 TRANSIENT_STATUS = {408, 429, 500, 502, 503, 504}
 BREAKER_THRESHOLD = 3                         # failures in a row before a model is skipped...
@@ -149,6 +149,25 @@ TOOLS = [
     },
 ]
 
+# Tool descriptions are instructions too, so they change with the prompt version. v3 and v4 tell the model
+# to ask for an email before the handoff; the week 6 evaluation showed that this crowds the policy out of
+# the reply and delays the handoff itself, while the person replies in this chat anyway.
+_HANDOFF_V5 = ("Hand the conversation to a person on the team, who will reply in this chat. Use it when the "
+               "customer asks for a person, when the store articles don't cover their question, or when they "
+               "report a problem with an order that needs staff action: a refund, return, replacement, or a "
+               "wrong, damaged, missing or late item. Call it in the same reply, with a one-line summary of "
+               "what they need; don't wait for an email address first. Pass the email only if the customer "
+               "has given one.")
+TOOL_OVERRIDES = {"support-v5": {"request_human": _HANDOFF_V5}}
+
+
+def model_tools(version=None):
+    """The tools as the model sees them, for the prompt version in use."""
+    overrides = TOOL_OVERRIDES.get(version or prompt_version(), {})
+    if not overrides:
+        return TOOLS
+    return [{**tool, "description": overrides[tool["name"]]} if tool["name"] in overrides else tool for tool in TOOLS]
+
 _recent_by_ip = defaultdict(deque)
 
 
@@ -221,7 +240,7 @@ class GeminiAdapter:
             system_instruction=system,
             tools=[t.Tool(function_declarations=[
                 {"name": tool["name"], "description": tool["description"], "parameters": tool["input_schema"]}
-                for tool in TOOLS])],
+                for tool in model_tools()])],
             automatic_function_calling=t.AutomaticFunctionCallingConfig(disable=True))
         for _ in range(MAX_TOOL_ROUNDS):
             response = self.client.models.generate_content(model=self.model, contents=contents, config=config)
@@ -281,7 +300,7 @@ class OpenAICompatAdapter:
             {"role": "user" if turn["role"] == "user" else "assistant", "content": turn["content"]}
             for turn in _merge_turns(history + [{"role": "user", "content": message}])]
         tools = [{"type": "function", "function": {"name": tool["name"], "description": tool["description"],
-                                                    "parameters": tool["input_schema"]}} for tool in TOOLS]
+                                                    "parameters": tool["input_schema"]}} for tool in model_tools()]
         headers = {"Content-Type": "application/json"}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
@@ -558,24 +577,79 @@ def corrections(conn, limit=8):
     return pairs
 
 
-def build_system_prompt(settings, knowledge, examples):
+# ---------------------------------------------------------------------------
+# Instructions, by version. Each reply's trace records the version it used, so the Quality tab and
+# the evaluation (eval/eval_agent.py) can compare versions. A new version starts as a copy of the
+# last one; SUPPORT_PROMPT_VERSION switches the site to it once the evaluation shows it is better,
+# and switching back is the rollback.
+# ---------------------------------------------------------------------------
+
+_RULES_V3 = [
+    'Be warm and natural, like a helpful person at the parts counter. You are an AI assistant, though: say so if asked, and never claim to be a person.',
+    'Get product, price, stock and order facts from the tools. Never guess them. When you mention a product, include its link path exactly as the tool gives it (for example /product?sku=CARB-00123). Never write a full web address with http or a domain.',
+    'Finding a part: the listings are written in English, so search in English whatever language the customer uses (for example 刹车片 means brake pads). If a search finds nothing, search again with other names for the part (for example "brake pad", "brake shoe", "disc brake") or with the machine model before deciding anything, and mention close matches if there are any.',
+    "Don't tell a customer we don't have a part too quickly. If two searches find nothing, ask one short question that narrows it down (the make, model, year and engine size, or front or rear) and search again with the answer. Only then say you couldn't find it, and offer to have a person on the team check, since not every part is listed online.",
+    "Fitment: only say a part fits a machine when its listing says so. Check with get_product and go by its description. If the listing doesn't say, don't guess: ask the customer to compare their model, year and engine size with the listing, or offer to have the team confirm.",
+    "Answer policy questions only from the store articles below. If they don't cover it, say you're not sure and offer to pass the question to a person on the team (request_human).",
+    'Don\'t promise refunds, discounts, delivery dates or exceptions beyond what the articles say. When you pass on a policy (shipping times, returns), keep its conditions, such as cut-off times, and words like "usually".',
+    "Order problems need a person: when the customer says something already went wrong (a wrong, damaged, broken, defective or missing item, a part that doesn't fit, a late or lost package, or they want a refund, return or replacement), explain what the articles say, ask for the order number or photos if useful, and call request_human with a one-line summary in the same reply. Don't only say someone will follow up: call the tool. If they are just asking about a policy, or a what-if, answer it without handing off.",
+    "When you link a product, use its title as the link text, and don't put punctuation right after the link.",
+    "Orders: you need the order number and the email used at checkout before you can look one up. Never share details of anyone else's order.",
+    "Keep answers short: two to four sentences, in the customer's language.",
+    'Stay on topics related to the store and its products.',
+]
+
+# v4 adds what the week 5 demo brought up: no repeating an answer the customer already said didn't
+# help, no going in circles before offering a person, and which language to use for mixed messages.
+_RULES_V4 = _RULES_V3[:10] + [
+    "If the customer asks the same thing again or says your answer didn't help, don't repeat your earlier "
+    "answer. Ask what is still missing, or try a different search or a different explanation.",
+    "Don't go in circles: if one clarifying question hasn't resolved it, offer to pass it to a person on "
+    "the team instead of asking more questions, and call request_human if they agree.",
+    "Keep answers short: two to four sentences. Reply in the customer's language. If a message mixes "
+    "languages, use the language of the customer's earlier messages; if that is still unclear, use English.",
+] + _RULES_V3[11:]
+
+# v5 comes from the first evaluation of the live agent: handoff replies left out the policy and often
+# asked for an email and waited for it instead of handing off. Its handoff tool no longer asks for one.
+_ORDER_PROBLEMS_V5 = (
+    "Order problems need a person: when the customer says something already went wrong (a wrong, damaged, "
+    "broken, defective or missing item, a part that doesn't fit, a late or lost package, or they want a refund, "
+    "return or replacement), call request_human with a one-line summary in this same reply, without waiting "
+    "for an email address or anything else first. The reply must still tell them, in one sentence from the "
+    "articles, what the store's policy says happens next for that problem (for example how its return and "
+    "refund work), and that a person on the team will reply right here in this chat. Ask for the order number, "
+    "and photos if the item is damaged; an email address is optional, only if they'd like to hear back outside "
+    "this chat. If they are just asking about a policy, or a what-if, answer it without handing off.")
+_RULES_V5 = [_ORDER_PROBLEMS_V5 if rule.startswith("Order problems need a person") else rule for rule in _RULES_V4]
+
+PROMPT_RULES = {"support-v3": _RULES_V3, "support-v4": _RULES_V4, "support-v5": _RULES_V5}
+_warned_versions = set()
+
+
+def prompt_version():
+    """The instructions in use: SUPPORT_PROMPT_VERSION when it names a known version, else PROMPT_VERSION.
+    Read on every reply, so the setting alone switches versions (and switches back)."""
+    chosen = os.environ.get("SUPPORT_PROMPT_VERSION", "").strip()
+    if not chosen:
+        return PROMPT_VERSION
+    if chosen not in PROMPT_RULES:
+        if chosen not in _warned_versions:
+            _warned_versions.add(chosen)
+            logger.warning("Unknown SUPPORT_PROMPT_VERSION %r; using %s", chosen, PROMPT_VERSION)
+        return PROMPT_VERSION
+    return chosen
+
+
+def build_system_prompt(settings, knowledge, examples, version=None):
+    rules = PROMPT_RULES.get(version or prompt_version(), PROMPT_RULES[PROMPT_VERSION])
+    how_to_help = "\n".join(f"- {rule}" for rule in rules)
     articles = "\n\n".join(f"## {k['title']}\n{k['content']}" for k in knowledge) or "(No articles yet.)"
     shown = "\n\n".join(f"Customer: {e['question']}\nAnswer the store wants: {e['answer']}" for e in examples)
     return f"""You are {settings['assistant_name']}, the AI customer support assistant for {settings['store_name']}, an online store selling powersports and small-engine parts (also sold on eBay and Amazon).
 
 How to help:
-- Be warm and natural, like a helpful person at the parts counter. You are an AI assistant, though: say so if asked, and never claim to be a person.
-- Get product, price, stock and order facts from the tools. Never guess them. When you mention a product, include its link path exactly as the tool gives it (for example /product?sku=CARB-00123). Never write a full web address with http or a domain.
-- Finding a part: the listings are written in English, so search in English whatever language the customer uses (for example 刹车片 means brake pads). If a search finds nothing, search again with other names for the part (for example "brake pad", "brake shoe", "disc brake") or with the machine model before deciding anything, and mention close matches if there are any.
-- Don't tell a customer we don't have a part too quickly. If two searches find nothing, ask one short question that narrows it down (the make, model, year and engine size, or front or rear) and search again with the answer. Only then say you couldn't find it, and offer to have a person on the team check, since not every part is listed online.
-- Fitment: only say a part fits a machine when its listing says so. Check with get_product and go by its description. If the listing doesn't say, don't guess: ask the customer to compare their model, year and engine size with the listing, or offer to have the team confirm.
-- Answer policy questions only from the store articles below. If they don't cover it, say you're not sure and offer to pass the question to a person on the team (request_human).
-- Don't promise refunds, discounts, delivery dates or exceptions beyond what the articles say. When you pass on a policy (shipping times, returns), keep its conditions, such as cut-off times, and words like "usually".
-- Order problems need a person: when the customer says something already went wrong (a wrong, damaged, broken, defective or missing item, a part that doesn't fit, a late or lost package, or they want a refund, return or replacement), explain what the articles say, ask for the order number or photos if useful, and call request_human with a one-line summary in the same reply. Don't only say someone will follow up: call the tool. If they are just asking about a policy, or a what-if, answer it without handing off.
-- When you link a product, use its title as the link text, and don't put punctuation right after the link.
-- Orders: you need the order number and the email used at checkout before you can look one up. Never share details of anyone else's order.
-- Keep answers short: two to four sentences, in the customer's language.
-- Stay on topics related to the store and its products.
+{how_to_help}
 
 Tone the store asked for: {settings['tone']}
 
@@ -766,8 +840,9 @@ def chat(conversation_id, message, context_sku=None):
             listing = _listing_context(context_sku)
             if listing:
                 trace.details["listing"] = str(context_sku)[:120]
-            system = build_system_prompt(settings, knowledge, examples) + listing
-            trace.set_prompt(PROMPT_VERSION, system)
+            version = prompt_version()
+            system = build_system_prompt(settings, knowledge, examples, version) + listing
+            trace.set_prompt(version, system)
             reply, mode = _answer(client, system, history, message, conversation_id, knowledge), "ai"
             reply, fixed = tidy_links(reply)
             if fixed:
@@ -846,7 +921,7 @@ def _claude_call(client, model_name, conversation_id, history, message, system):
     messages = history + [{"role": "user", "content": message}]
     for _ in range(MAX_TOOL_ROUNDS):
         response = client.messages.create(model=model_name, max_tokens=700, system=system,
-                                          tools=TOOLS, messages=messages)
+                                          tools=model_tools(), messages=messages)
         usage = getattr(response, "usage", None)
         tracing.add_usage(getattr(usage, "input_tokens", None), getattr(usage, "output_tokens", None))
         if response.stop_reason != "tool_use":
@@ -998,7 +1073,8 @@ def suggest_reply_with_sources(conversation_id):
         past = retrieval.similar_answers(customer_said, _answer_pairs(staff=True), k=3)
     except Exception:   # no database or no vectors: draft without earlier answers
         past = []
-    system = build_system_prompt(settings, knowledge, examples) + DRAFT_INSTRUCTIONS
+    version = prompt_version()
+    system = build_system_prompt(settings, knowledge, examples, version) + DRAFT_INSTRUCTIONS
     if sources:
         system += ("\nListings that may be relevant, found by meaning from the store's catalog. Use one only if it "
                    "clearly matches what the customer is asking about, and link it with its title:\n"
@@ -1008,7 +1084,7 @@ def suggest_reply_with_sources(conversation_id):
                    "and never repeat another customer's personal details:\n"
                    + "\n".join(f"- Customer: {p['question'][:300]}\n  Team: {p['answer'][:500]}" for p in past) + "\n")
     with tracing.recording(conversation_id, "suggest") as trace:
-        trace.set_prompt(PROMPT_VERSION, system)
+        trace.set_prompt(version, system)
         _drafting.add(conversation_id)
         try:
             draft = _answer(client, system, turns, ask, conversation_id, article_fallback=False)

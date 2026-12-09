@@ -16,6 +16,7 @@ keeps working without them. Thresholds: RAG_MIN_SCORE (listings, default 0.55) a
 import json
 import os
 import re
+import time
 from collections import Counter
 from pathlib import Path
 
@@ -131,6 +132,31 @@ def _load():
     return _index
 
 
+_PG_READY = {}            # DATABASE_URL -> (when checked, whether pgvector holds listing vectors)
+_PG_CHECK_SECONDS = 600
+
+
+def _pg_has_vectors(url):
+    """Whether kb_embeddings exists and has rows, checked at most every ten minutes. Without vectors
+    there is nothing to compare a query with, so search() skips the embedding call."""
+    now = time.monotonic()
+    known = _PG_READY.get(url)
+    if known and now - known[0] < _PG_CHECK_SECONDS:
+        return known[1]
+    ready = False
+    try:
+        import psycopg
+        with psycopg.connect(url) as conn, conn.cursor() as cur:
+            cur.execute("SELECT to_regclass('kb_embeddings') IS NOT NULL")
+            if cur.fetchone()[0]:
+                cur.execute("SELECT EXISTS (SELECT 1 FROM kb_embeddings)")
+                ready = bool(cur.fetchone()[0])
+    except Exception:
+        ready = False
+    _PG_READY[url] = (now, ready)
+    return ready
+
+
 def _pg_rows(q, limit=50):
     """Nearest listings from pgvector, or None when no Postgres is configured."""
     url = os.environ.get("DATABASE_URL", "")
@@ -167,11 +193,15 @@ def search(query, k=3, threshold=None):
     if not query:
         return []
     try:
+        url = os.environ.get("DATABASE_URL", "")
+        use_pg = url.startswith("postgres") and _pg_has_vectors(url)
+        if not use_pg and _load()["vecs"] is None:
+            return []              # no listing vectors anywhere: don't pay for an embedding call
         q = _embed_query(query[:2000])
         if q is None:
             return []
         import numpy as np
-        pg = _pg_rows(q)
+        pg = _pg_rows(q) if use_pg else None
         if pg is not None:
             index = {"rows": pg}
             scores = np.array([r["score"] for r in pg])

@@ -567,7 +567,7 @@ The work started from real data rather than guesses about what buyers ask.
 
 ### Evaluation
 
-- **Test set:** `backend/data/qa/qa_test_set_v1.csv`, 70 questions: 42 after-sale messages rewritten from real buyer complaints, 20 pre-sale questions from real listings, 8 policy questions. Each has answer key points and whether it should go to a person.
+- **Test set:** `backend/eval/data/qa_test_set_v1.csv` (in git without the original buyer comments; the full file stays in `backend/data/qa/`), 70 questions: 42 after-sale messages rewritten from real buyer complaints, 20 pre-sale questions from real listings, 8 policy questions. Each has answer key points and whether it should go to a person.
 - **Judge:** a Gemini model grades every reply for key points covered, correct handoff, and unsupported claims (spot-checked against human judgement: 8 of 10 agree).
 - **Metrics:** reply accuracy (all key points, correct handoff, nothing unsupported), automation rate, key-point coverage, escalation accuracy, unsupported-claim rate, median latency.
 - **Tracking:** every run is logged to MLflow (`backend/data/mlflow.db`). Browse with `mlflow ui --backend-store-uri sqlite:///data/mlflow.db` from `backend/`.
@@ -588,6 +588,26 @@ Before the fixes, the live chatbot handed **0 of 42** after-sale problems to sta
 
 **Caveats:** 70 questions is a small set, and prompt v2 and the thresholds were tuned after reading it, so those results are optimistic until a fresh set of real, colloquial questions confirms them. Eight of the nine store policies are still assumed until confirmed with the store.
 
+### Evaluating the live agent, and the CI gate
+
+`backend/eval/eval_agent.py` grades the agent the site actually runs: the same prompt version, tools, order-problem safety net and backup models, on a throwaway SQLite database holding the listings and the store facts (it ignores `DATABASE_URL` and sends no notifications). The judge is the one above, so the numbers are comparable.
+
+- **Pre-sale questions** say "this part", so they are asked from the page of the listing they were written about, as the chat window does on product pages. `eval/data/presale_sources.csv` names those listings by eBay item ID, matched by the details in each question's key points.
+- **Metrics:** reply accuracy; escalation accuracy measured on what the system did (a `request_human` call or the safety net), not on the wording; broken handoff promises (the reply says staff will follow up, but nobody was told); unsupported claims; Recall@6 and MRR of the `search_products` tool on one customer search per listing; latency p50 and p95; tokens and estimated cost per reply.
+- **Prompt versions:** `support_agent.PROMPT_RULES` holds every version, and each reply's trace records the one it used. `SUPPORT_PROMPT_VERSION` switches the site to another version, and switching back is the rollback. v4 adds three rules from the week 5 demo feedback: don't repeat an answer the customer said didn't help, offer a person instead of going in circles, and which language to use when a message mixes languages. v5 comes from the first evaluation of the live agent: handoff replies often left out the policy and asked for an email address, then waited for it instead of handing off. So v5 states the policy in one sentence, hands off in the same reply, and makes the email optional, since the person replies in the chat. Tool descriptions change with the version too (`support_agent.model_tools`).
+
+```bash
+cd backend
+python eval/eval_agent.py run                       # the version the site uses
+python eval/eval_agent.py run --prompt support-v4   # a candidate
+python eval/eval_agent.py compare                   # every run side by side
+python eval/check_gate.py eval/out/support-v4/metrics.json
+```
+
+**CI gate:** `.github/workflows/eval.yml` runs the evaluation when the assistant's code, instructions or evaluation change, and on demand from the Actions tab. It needs the `GEMINI_API_KEY` repository secret. `eval/check_gate.py` then compares the run with `eval/baseline.json` for the same setup and fails when reply or escalation accuracy drops more than 7 points, unsupported claims rise more than 3, or search Recall@6 drops more than 10. The listings stay out of git, so CI grades the 50 questions that don't need them; the full 70 run locally.
+
+**First measurements without a model:** the rule-based safety net alone hands 29 of the 39 problems that need a person to staff and wrongly hands off 2 of the other 31, so the model's own handoffs cover the rest. Keyword search alone finds 9 of the 10 listings; the miss is a listing with a Spanish title, which the meaning search is there to catch.
+
 ### ReAct agent and the fine-tuned model (LLW)
 
 The agent (`backend/eval/merchy_react.py`) thinks step by step and calls four tools: `SearchListings` (BM25 over the listings with a vehicle make/year boost), `GetProduct`, `GetPolicy`, and `HandToStaff`. Each step is one assistant message; each tool result goes back as an observation, which is also the fine-tuning format.
@@ -605,14 +625,14 @@ Fine-tuning: Unsloth, `unsloth/Qwen2.5-7B-Instruct-bnb-4bit`, LoRA r=16 on all a
 
 ### Data and privacy
 
-Everything under `backend/data/` stays out of git: buyer feedback, listings, generated training data, model outputs, the LoRA adapter, and the MLflow database. Clear notebook outputs before committing (`jupyter nbconvert --clear-output --inplace eval/chatbot_qa_eval.ipynb`).
+Everything under `backend/data/` stays out of git: buyer feedback, listings, generated training data, model outputs, the LoRA adapter, and the MLflow database. The test set and store facts are copied to `backend/eval/data/` so CI can grade the agent; the copy leaves out the original buyer comments. Clear notebook outputs before committing (`jupyter nbconvert --clear-output --inplace eval/chatbot_qa_eval.ipynb`).
 
 ### Next steps
 
 - Grade a fresh set of colloquial questions to check the gains hold.
 - Rebalance the training traces (more pre-sale and policy) and retrain without packing.
 - Multi-turn agent that collects order details and photos before handing off, evaluated with a simulated customer.
-- A CI gate that fails a pull request when escalation accuracy, reply accuracy or Recall@k drops.
+- Load the listing vectors into pgvector on the deployed server (`backend/import_embeddings_to_pgvector.py`); without them, production search is keyword-only.
 - Export LLW to GGUF and serve it with Ollama; deploy the app on AWS with listing vectors in pgvector.
 
 ## One important design fix worth calling out
