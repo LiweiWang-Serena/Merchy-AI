@@ -208,9 +208,11 @@
   /* The diagram lit up along the path a message takes: done (filled), running and waiting (moving borders) */
   #ops-flow .flow-active > rect, #ops-flow .flow-active > path, #ops-flow .flow-active > polygon,
   #ops-flow .flow-active > circle, #ops-flow .flow-active > ellipse {
-    fill: #e3edf9 !important; stroke: var(--blue) !important; stroke-width: 2.5px !important; }
+    stroke: var(--blue) !important; stroke-width: 3px !important; }
+  #ops-flow g.node.flow-active, #ops-flow g.node.flow-running, #ops-flow g.node.flow-waiting {
+    filter: drop-shadow(0 0 5px rgba(47, 95, 143, .45)); }
   #ops-flow .flow-running > rect, #ops-flow .flow-running > path, #ops-flow .flow-running > polygon {
-    fill: #eef4fc !important; stroke: var(--blue) !important; stroke-width: 3px !important;
+    stroke: var(--blue) !important; stroke-width: 3px !important;
     stroke-dasharray: 6 4 !important; animation: flow-dash .7s linear infinite; }
   #ops-flow .flow-waiting > rect, #ops-flow .flow-waiting > path, #ops-flow .flow-waiting > polygon {
     fill: #fff3d6 !important; stroke: #b07d1f !important; stroke-width: 3px !important;
@@ -222,6 +224,13 @@
     #ops-flow .flow-running > *, #ops-flow .flow-waiting > *, #ops-flow path.flow-edge-active { animation: none !important; }
   }
   .ops-path { margin: 6px 0 0; font-weight: 600; color: var(--blue-deep); min-height: 1.3em; }
+  .flow-legend { display: flex; flex-wrap: wrap; gap: 6px 16px; margin: 8px 0 4px; font-size: 13px; color: var(--ink); }
+  .flow-legend span { display: inline-flex; align-items: center; gap: 6px; }
+  .flow-chip { width: 14px; height: 14px; border-radius: 4px; border: 2px solid; display: inline-block; }
+  .flow-chip.agent { background: #e8f0fb; border-color: #2f5d8a; }
+  .flow-chip.human { background: #fff3d6; border-color: #b07d1f; }
+  .flow-chip.code { background: #f3f3f3; border-color: #9a9a9a; }
+  .flow-chip.lit { background: #fff; border: 2px dashed var(--blue); }
   .ops-flow pre { white-space: pre-wrap; font-size: 12px; }
   #page-operations > h2 { margin-top: 24px; }
   .ops-actions-wrap { overflow-x: auto; }
@@ -386,8 +395,15 @@
         <h2>How a message is handled</h2>
         <div class="ops-flow" id="ops-flow"><p class="hint">Loading…</p></div>
         <p class="ops-path" id="ops-path" aria-live="polite"></p>
-        <p class="hint">Drawn from the LangGraph graph the app runs (agent_graph.py). Customer chat takes the support
-          branch; the team's instructions take the operations branch, where every change stops for approval.</p>
+        <div class="flow-legend">
+          <span><i class="flow-chip agent"></i>AI agent</span>
+          <span><i class="flow-chip human"></i>A person decides</span>
+          <span><i class="flow-chip code"></i>Plain code</span>
+          <span><i class="flow-chip lit"></i>Lit up: the last message's path</span>
+        </div>
+        <p class="hint">Drawn from the LangGraph graph the app runs (agent_graph.py). Two AI agents: the support agent
+          answers customers and can only look things up; the operations agent carries out the team's instructions,
+          and every change it proposes stops for a person's approval.</p>
       </div>
     </div>
     <h2>Recent changes</h2>
@@ -464,10 +480,13 @@ function flowClear(states = ["flow-active", "flow-running", "flow-waiting", "flo
   $("ops-flow").querySelectorAll(states.map(c => "." + c).join(",")).forEach(el => el.classList.remove(...states));
 }
 
+const FLOW_NAMES = { route: "route", support: "support agent", operations: "operations agent",
+                     approval: "staff approval", apply: "apply or cancel" };
+
 function flowCaption(nodes, waitingAt) {
-  const ran = nodes.filter(n => n !== "__start__");
-  $("ops-path").textContent = ran.length
-    ? `Path: ${ran.join(" → ")}${waitingAt.length ? ` → ${waitingAt[0]} (waiting for your decision)` : " → done"}` : "";
+  const ran = nodes.filter(n => n !== "__start__").map(n => FLOW_NAMES[n] || n);
+  $("ops-path").textContent = ran.length ? `Path: ${ran.join(" → ")}`
+    + (waitingAt.length ? ` → ${FLOW_NAMES[waitingAt[0]] || waitingAt[0]} (waiting for your decision)` : " → reply") : "";
 }
 
 // While the server works: what's known so far is lit, and the next node's border moves.

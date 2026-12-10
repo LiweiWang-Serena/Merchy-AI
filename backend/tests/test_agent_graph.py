@@ -228,3 +228,13 @@ def test_each_answer_says_which_nodes_ran_and_where_the_graph_waits(monkeypatch)
     assert proposed["path"] == ["route", "operations"] and proposed["waiting_at"] == ["approval"]
     assert decided["path"] == ["approval", "apply"] and decided["waiting_at"] == []
     assert talk["path"] == ["route", "operations"] and talk["waiting_at"] == [] and talk["pending"] is None
+
+
+def test_the_diagram_is_read_from_the_graph_and_shows_who_decides_each_step():
+    text = agent_graph.flow_mermaid()
+    for arrow in ("__start__ --> route", "route -.->|customer| support", "route -.->|team| operations",
+                  "operations -.->|change proposed| approval", "operations -.->|no change| __end__",
+                  "approval --> apply", "apply --> __end__", "support --> __end__"):
+        assert arrow in text
+    assert "class support,operations agent" in text and "class approval human" in text
+    assert "class route,apply code" in text and "<b>Operations agent</b>" in text

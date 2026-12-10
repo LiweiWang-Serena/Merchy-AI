@@ -262,10 +262,12 @@ def build():
                        ("approval", approval), ("apply", apply)):
         graph.add_node(name, node)
     graph.add_edge(START, "route")
-    graph.add_conditional_edges("route", lambda s: s["route"], {"support": "support", "operations": "operations"})
+    # The branch names ("customer", "team", ...) are what the diagram writes on each arrow.
+    graph.add_conditional_edges("route", lambda s: "team" if s["route"] == "operations" else "customer",
+                                {"customer": "support", "team": "operations"})
     graph.add_edge("support", END)
-    graph.add_conditional_edges("operations", lambda s: "approval" if s.get("proposal") else "end",
-                                {"approval": "approval", "end": END})
+    graph.add_conditional_edges("operations", lambda s: "change proposed" if s.get("proposal") else "no change",
+                                {"change proposed": "approval", "no change": END})
     graph.add_edge("approval", "apply")
     graph.add_edge("apply", END)
     return graph
@@ -453,6 +455,42 @@ def decide(thread_id, decision):
             "path": path, "waiting_at": list(state.next)}
 
 
+# How the admin page shows each node: a plain label, and who decides there (an AI agent, a person, or code).
+FLOW_NODES = {
+    "__start__": ("A message comes in", "io"),
+    "route": ("Route by channel<br/><i>chat window or admin page</i>", "code"),
+    "support": ("<b>Support agent</b><br/>replies to customers<br/>"
+                "<i>tools: search_products, get_product,<br/>check_order, request_human</i>", "agent"),
+    "operations": ("<b>Operations agent</b><br/>carries out the team's instructions<br/>"
+                   "<i>tools: find_products, set_price, set_stock</i>", "agent"),
+    "approval": ("<b>Staff approval</b><br/><i>Approve or Reject</i>", "human"),
+    "apply": ("Apply or cancel the change", "code"),
+    "__end__": ("Reply", "io"),
+}
+FLOW_STYLES = {
+    "agent": "fill:#e8f0fb,stroke:#2f5d8a,stroke-width:2px,color:#16324f",
+    "human": "fill:#fff3d6,stroke:#b07d1f,stroke-width:2px,color:#4a3510",
+    "code": "fill:#f3f3f3,stroke:#9a9a9a,color:#333333",
+    "io": "fill:#ffffff,stroke:#9a9a9a,color:#333333",
+}
+
+
 def flow_mermaid():
-    """The graph as a Mermaid flowchart, for the admin page."""
-    return build().compile().get_graph().draw_mermaid()
+    """The graph as a Mermaid flowchart for the admin page. The nodes and arrows are read from the compiled
+    graph (dotted arrows are branches, labelled with the branch's name); FLOW_NODES only says how to show
+    them. Node ids stay the graph's own names, which the page's animation looks for."""
+    drawn = build().compile().get_graph()
+    kind = {node: FLOW_NODES.get(node, (node, "code"))[1] for node in drawn.nodes}
+    lines = ["flowchart TD"]
+    for node in drawn.nodes:
+        label = FLOW_NODES.get(node, (node, "code"))[0].replace('"', "'")
+        lines.append(f'    {node}(["{label}"])' if kind[node] == "io" else f'    {node}("{label}")')
+    for edge in drawn.edges:
+        arrow = "-.->" if edge.conditional else "-->"
+        lines.append(f"    {edge.source} {arrow}{f'|{edge.data}|' if edge.data else ''} {edge.target}")
+    for name, style in FLOW_STYLES.items():
+        lines.append(f"    classDef {name} {style}")
+        members = [node for node in drawn.nodes if kind[node] == name]
+        if members:
+            lines.append(f"    class {','.join(members)} {name}")
+    return "\n".join(lines)
