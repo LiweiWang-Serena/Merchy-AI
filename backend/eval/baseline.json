@@ -76,6 +76,47 @@
         "cost_per_reply_usd": 0.0012
       },
       "updated_at": "2026-12-09"
+    },
+    "keyword|test 16a60e67214d|facts 6efb5e698efc|listings none|consent-first": {
+      "run": "support-v6",
+      "setup": {
+        "prompt_version": "support-v6",
+        "criteria": "consent-first",
+        "prompt_sha": "2f64a143478e310e",
+        "provider": "gemini",
+        "model": "gemini-3.5-flash-lite",
+        "search_mode": "keyword",
+        "test_sha": "16a60e67214d4065",
+        "facts_sha": "6efb5e698efcb57b",
+        "listings_sha": "none",
+        "sources_sha": "cce9f44eabb528d0",
+        "questions": 50,
+        "judge": "gemini-3.5-flash-lite (judge v1)"
+      },
+      "metrics": {
+        "questions": 50,
+        "reply_accuracy": 0.5,
+        "reply_accuracy_by_wording": null,
+        "key_point_coverage": 0.6796,
+        "escalation_accuracy": 0.92,
+        "missed_handoffs": 4,
+        "unneeded_handoffs": 0,
+        "broken_handoff_promises": 0,
+        "handoff_when_asked": 1.0,
+        "unneeded_offers": 2,
+        "unsupported_rate": 0.02,
+        "presale_looked_up": null,
+        "search_recall_at_6": null,
+        "search_mrr": null,
+        "error_rate": 0.0,
+        "fallback_rate": 0.0,
+        "latency_p50_s": 2.14,
+        "latency_p95_s": 12.02,
+        "avg_input_tokens": 1635.8,
+        "avg_output_tokens": 64.74,
+        "cost_per_reply_usd": 0.0007
+      },
+      "updated_at": "2026-12-10"
     }
   }
 }
