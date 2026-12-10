@@ -205,6 +205,23 @@
   .ops-row input { flex: 1; min-width: 0; padding: 9px 12px; border: 1px solid var(--blue-line); border-radius: 6px; font: inherit; }
   .ops-new { margin-top: 8px; }
   .ops-flow svg { max-width: 100%; height: auto; }
+  /* The diagram lit up along the path a message takes: done (filled), running and waiting (moving borders) */
+  #ops-flow .flow-active > rect, #ops-flow .flow-active > path, #ops-flow .flow-active > polygon,
+  #ops-flow .flow-active > circle, #ops-flow .flow-active > ellipse {
+    fill: #e3edf9 !important; stroke: var(--blue) !important; stroke-width: 2.5px !important; }
+  #ops-flow .flow-running > rect, #ops-flow .flow-running > path, #ops-flow .flow-running > polygon {
+    fill: #eef4fc !important; stroke: var(--blue) !important; stroke-width: 3px !important;
+    stroke-dasharray: 6 4 !important; animation: flow-dash .7s linear infinite; }
+  #ops-flow .flow-waiting > rect, #ops-flow .flow-waiting > path, #ops-flow .flow-waiting > polygon {
+    fill: #fff3d6 !important; stroke: #b07d1f !important; stroke-width: 3px !important;
+    stroke-dasharray: 6 4 !important; animation: flow-dash .9s linear infinite; }
+  #ops-flow path.flow-edge-active { stroke: var(--blue) !important; stroke-width: 2.5px !important;
+    stroke-dasharray: 7 5 !important; animation: flow-dash .6s linear infinite; }
+  @keyframes flow-dash { to { stroke-dashoffset: -24; } }
+  @media (prefers-reduced-motion: reduce) {
+    #ops-flow .flow-running > *, #ops-flow .flow-waiting > *, #ops-flow path.flow-edge-active { animation: none !important; }
+  }
+  .ops-path { margin: 6px 0 0; font-weight: 600; color: var(--blue-deep); min-height: 1.3em; }
   .ops-flow pre { white-space: pre-wrap; font-size: 12px; }
   #page-operations > h2 { margin-top: 24px; }
   .ops-actions-wrap { overflow-x: auto; }
@@ -368,6 +385,7 @@
       <div class="ops-side">
         <h2>How a message is handled</h2>
         <div class="ops-flow" id="ops-flow"><p class="hint">Loading…</p></div>
+        <p class="ops-path" id="ops-path" aria-live="polite"></p>
         <p class="hint">Drawn from the LangGraph graph the app runs (agent_graph.py). Customer chat takes the support
           branch; the team's instructions take the operations branch, where every change stops for approval.</p>
       </div>
@@ -427,6 +445,59 @@ document.querySelectorAll(".page-tab").forEach(t => {
 // ---- Operations: the team's assistant (agent_graph.py). Every change waits for approval. ----
 let opsThread = null, opsFlowDrawn = false;
 
+// The diagram, lit up along the path each message takes (the nodes the graph reports it ran).
+const FLOW_STEP_MS = 320;
+let flowRun = 0;                     // a newer message stops an older animation
+const flowSleep = ms => new Promise(done => setTimeout(done, ms));
+
+function flowNodes(name) {
+  const id = new RegExp(`^flowchart-${name}-\\d+$`);
+  return [...$("ops-flow").querySelectorAll("g.node")].filter(g => id.test(g.id));
+}
+
+function flowEdges(from, to) {
+  return [...$("ops-flow").querySelectorAll("path")].filter(p =>
+    (p.classList.contains(`LS-${from}`) && p.classList.contains(`LE-${to}`)) || (p.id || "").startsWith(`L-${from}-${to}-`));
+}
+
+function flowClear(states = ["flow-active", "flow-running", "flow-waiting", "flow-edge-active"]) {
+  $("ops-flow").querySelectorAll(states.map(c => "." + c).join(",")).forEach(el => el.classList.remove(...states));
+}
+
+function flowCaption(nodes, waitingAt) {
+  const ran = nodes.filter(n => n !== "__start__");
+  $("ops-path").textContent = ran.length
+    ? `Path: ${ran.join(" → ")}${waitingAt.length ? ` → ${waitingAt[0]} (waiting for your decision)` : " → done"}` : "";
+}
+
+// While the server works: what's known so far is lit, and the next node's border moves.
+function flowThinking(done, next) {
+  flowRun++;
+  flowClear();
+  done.forEach((node, i) => {
+    if (i) flowEdges(done[i - 1], node).forEach(p => p.classList.add("flow-edge-active"));
+    flowNodes(node).forEach(g => g.classList.add("flow-active"));
+  });
+  flowEdges(done[done.length - 1], next).forEach(p => p.classList.add("flow-edge-active"));
+  flowNodes(next).forEach(g => g.classList.add("flow-running"));
+  $("ops-path").textContent = "Working…";
+}
+
+// When the answer arrives: light the path it took, step by step, ending at the end or at the node that waits.
+async function flowPlay(nodes, waitingAt = [], keep = false) {
+  const run = ++flowRun;
+  flowClear(keep ? ["flow-running", "flow-waiting"] : undefined);
+  flowCaption(nodes, waitingAt);
+  const all = [...nodes, waitingAt.length ? waitingAt[0] : "__end__"];
+  for (let i = 0; i < all.length; i++) {
+    if (run !== flowRun) return;
+    if (i) flowEdges(all[i - 1], all[i]).forEach(p => p.classList.add("flow-edge-active"));
+    const waits = i === all.length - 1 && waitingAt.length;
+    flowNodes(all[i]).forEach(g => g.classList.add(waits ? "flow-waiting" : "flow-active"));
+    await flowSleep(FLOW_STEP_MS);
+  }
+}
+
 function opsLine(role, text) {
   const log = $("ops-log"), hint = log.querySelector(".hint");
   if (hint) hint.remove();
@@ -455,22 +526,26 @@ async function opsSend() {
   $("ops-send").disabled = true;
   opsLine("team", text);
   input.value = "";
+  flowThinking(["__start__", "route"], "operations");      // the team's messages always take this branch
   try {
     const r = await call("/ops/chat", { message: text, thread_id: opsThread });
     opsThread = r.thread_id;
     opsLine("assistant", r.reply);
     opsPending(r.pending);
+    flowPlay(["__start__", ...(r.path || [])], r.waiting_at || []);
     if (r.pending) loadOpsActions();
-  } catch (e) { note(e.message, "error"); opsPending(null); }
+  } catch (e) { note(e.message, "error"); opsPending(null); flowRun++; flowClear(); $("ops-path").textContent = ""; }
   if (!$("ops-input").disabled) input.focus();
 }
 
 async function opsDecide(decision) {
   const buttons = $("ops-pending").querySelectorAll("button");
   buttons.forEach(b => { b.disabled = true; });
+  flowNodes("approval").forEach(g => { g.classList.remove("flow-waiting"); g.classList.add("flow-running"); });
   try {
     const r = await call("/ops/decide", { thread_id: opsThread, decision });
     opsLine("assistant", r.reply);
+    flowPlay(r.path || [], r.waiting_at || [], true);
     opsPending(null);
     $("ops-input").focus();
     loadOpsActions();
@@ -518,6 +593,9 @@ $("ops-new").onclick = () => {
   opsThread = null;
   $("ops-log").innerHTML = "";
   opsPending(null);
+  flowRun++;
+  flowClear();
+  $("ops-path").textContent = "";
   opsLine("assistant", "New thread. What would you like to change?");
   $("ops-input").focus();
 };

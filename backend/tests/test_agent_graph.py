@@ -215,3 +215,16 @@ def test_the_planner_is_told_to_propose_with_the_tool_not_ask_in_words():
     # The approval card is the confirmation: a reply asking "do you approve?" would make the team approve twice.
     assert "call set_price or set_stock right away" in agent_graph.PLANNER_SYSTEM
     assert "don't ask\n  for approval or confirmation in a reply" in agent_graph.PLANNER_SYSTEM
+
+
+def test_each_answer_says_which_nodes_ran_and_where_the_graph_waits(monkeypatch):
+    _setup(monkeypatch, {"tool": "set_price", "args": {"sku": "CARB-H", "price": 30}},
+           {"tool": "none", "reply": "I can change prices and stock counts."})
+    with temp_database():
+        _products()
+        proposed = agent_graph.team_message("Set CARB-H to $30")
+        decided = agent_graph.decide(proposed["thread_id"], "approve")
+        talk = agent_graph.team_message("What can you do?")
+    assert proposed["path"] == ["route", "operations"] and proposed["waiting_at"] == ["approval"]
+    assert decided["path"] == ["approval", "apply"] and decided["waiting_at"] == []
+    assert talk["path"] == ["route", "operations"] and talk["waiting_at"] == [] and talk["pending"] is None

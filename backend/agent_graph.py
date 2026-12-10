@@ -414,6 +414,14 @@ def customer_message(conversation_id, message, context_sku=None):
     return state["result"]
 
 
+def _run(graph, payload, config):
+    """Runs the graph and returns the nodes it went through, in order, and its state afterwards."""
+    path = []
+    for chunk in graph.stream(payload, config, stream_mode="updates"):
+        path += [name for name in chunk if name != "__interrupt__"]
+    return path, graph.get_state(config)
+
+
 def team_message(message, thread_id=None, staff=""):
     """An instruction from the admin page. A change comes back as `pending`, waiting for decide()."""
     message = (message or "").strip()
@@ -426,9 +434,10 @@ def team_message(message, thread_id=None, staff=""):
     graph = team_graph()
     if graph.get_state(config).next:
         raise ValueError("A change is waiting for your decision. Approve or reject it first.")
-    out = graph.invoke({"channel": "team", "message": message, "staff": staff}, config)
-    pending = out.get("proposal") if "__interrupt__" in out else None
-    return {"thread_id": thread_id, "reply": out.get("reply", ""), "pending": pending}
+    path, state = _run(graph, {"channel": "team", "message": message, "staff": staff}, config)
+    waiting = list(state.next)                    # ["approval"] while a change waits for a person
+    return {"thread_id": thread_id, "reply": state.values.get("reply", ""),
+            "pending": state.values.get("proposal") if waiting else None, "path": path, "waiting_at": waiting}
 
 
 def decide(thread_id, decision):
@@ -439,8 +448,9 @@ def decide(thread_id, decision):
     graph = team_graph()
     if not graph.get_state(config).next:
         raise ValueError("Nothing is waiting for a decision there; it may have been decided already.")
-    out = graph.invoke(Command(resume=decision), config)
-    return {"thread_id": thread_id, "reply": out.get("reply", ""), "pending": None}
+    path, state = _run(graph, Command(resume=decision), config)
+    return {"thread_id": thread_id, "reply": state.values.get("reply", ""), "pending": None,
+            "path": path, "waiting_at": list(state.next)}
 
 
 def flow_mermaid():
