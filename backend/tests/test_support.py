@@ -970,3 +970,44 @@ def test_only_the_team_can_polish_and_an_empty_answer_is_refused():
     assert anonymous.status_code == 401
     assert ok.status_code == 200 and ok.get_json()["polished"] == "Hi there!"
     assert empty.status_code == 400 and "Write the corrected answer first" in empty.get_json()["error"]
+
+
+# ---------------------------------------------------------------------------
+# A used-up quota: described by which limit and when it resets; a daily limit isn't retried
+# ---------------------------------------------------------------------------
+
+class QuotaError(Exception):
+    """Like google-genai's ClientError for a 429: the useful part comes after a long general message."""
+    def __init__(self, per):
+        detail = ("limit: 500, model: gemini-3.5-flash-lite, description: Generate content requests per day limit "
+                  "exceeded on Free Tier.\nPlease retry in 4h50m34.184025051s.', 'details': [{'quotaId': "
+                  "'GenerateRequestsPerDayPerProjectPerModel-FreeTier'}]" if per == "day" else
+                  "limit: 15, model: gemini-3.5-flash-lite, description: Generate content requests per minute "
+                  "limit exceeded.\nPlease retry in 17.3s.'")
+        super().__init__("429 RESOURCE_EXHAUSTED. {'error': {'code': 429, 'message': 'You exceeded your current "
+                         "quota, please check your plan and billing details. For more information on this error, "
+                         "head to: https://aistudio.google.com/docs/rate-limits. To monitor your current usage, head "
+                         "to: https://ai.dev/rate-limit. \n* Quota exceeded for metric: generativelanguage."
+                         "googleapis.com/generate_content_free_tier_requests, " + detail + "}}")
+        self.status_code = 429
+
+
+def test_a_used_up_quota_is_described_by_its_limit_and_when_it_resets():
+    assert support_agent._describe(QuotaError("day")) == ("QuotaError: 429 RESOURCE_EXHAUSTED: the daily request "
+                                                          "limit (500) for gemini-3.5-flash-lite is used up; resets in 4h50m")
+    assert support_agent._describe(QuotaError("minute")).endswith("per-minute request limit (15) for "
+                                                                  "gemini-3.5-flash-lite is used up; resets in 17s")
+    assert support_agent._describe(ValueError("x" * 400)) == "ValueError: " + "x" * 300     # others as before
+
+
+def test_a_daily_limit_moves_on_at_once_but_a_per_minute_limit_gets_one_retry():
+    daily, minute = Flaky(QuotaError("day")), Flaky(QuotaError("minute"), QuotaError("minute"))
+    with temp_database():
+        with claude(daily):
+            first = support_agent.chat(None, "Do you have brake cables?")
+        with claude(minute):
+            support_agent.chat(None, "Do you have brake cables?")
+        traces = saved_traces()
+    assert first["reply"] == support_agent.TROUBLE_REPLY
+    assert daily.calls == 1 and minute.calls == 2
+    assert "daily request limit (500)" in traces[0]["error"] and "resets in 4h50m" in traces[0]["error"]

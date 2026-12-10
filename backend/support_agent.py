@@ -417,9 +417,31 @@ def _status_code(exc):
     return value if isinstance(value, int) else None
 
 
+_PER_DAY = re.compile(r"PerDay|per day", re.I)
+_PER_MINUTE = re.compile(r"PerMinute|per minute", re.I)
+_QUOTA_LIMIT = re.compile(r"limit: (\d+), model: ([\w.\-]+)")
+_RETRY_IN = re.compile(r"retry in (?:(\d+)h)?(?:(\d+)m(?!s))?(?:([\d.]+)s)?", re.I)
+
+
+def daily_limit(exc_or_text):
+    """A daily request limit (the free tier's, say): it resets in hours, so retrying the same model is pointless."""
+    text = str(exc_or_text or "")
+    return ("RESOURCE_EXHAUSTED" in text and bool(_PER_DAY.search(text))) or "daily request limit" in text
+
+
+def _wait_text(match):
+    hours, minutes, seconds = int(match.group(1) or 0), int(match.group(2) or 0), float(match.group(3) or 0)
+    if hours:
+        return f"{hours}h{minutes:02d}m"
+    return f"{minutes}m" if minutes else f"{max(1, round(seconds))}s"
+
+
 def _transient(exc):
     """Worth one retry: rate limits, server errors and timeouts. A retired model (404) or a bad key
-    (401, 403) fails the same way every time, so those move straight on to the next model."""
+    (401, 403) fails the same way every time, so those move straight on to the next model, and so does
+    a used-up daily limit."""
+    if daily_limit(exc):
+        return False
     status = _status_code(exc)
     if status is not None:
         return status in TRANSIENT_STATUS
@@ -428,7 +450,18 @@ def _transient(exc):
 
 
 def _describe(exc):
-    return f"{type(exc).__name__}: {str(exc)[:300]}"
+    """What went wrong, short enough for a trace. For a used-up quota, which limit and when it resets: the
+    provider's message only says so after several hundred characters of general advice."""
+    text = str(exc)
+    if "RESOURCE_EXHAUSTED" in text:
+        period = "daily " if _PER_DAY.search(text) else "per-minute " if _PER_MINUTE.search(text) else ""
+        limit, wait = _QUOTA_LIMIT.search(text), _RETRY_IN.search(text)
+        summary = (f"429 RESOURCE_EXHAUSTED: the {period}request limit"
+                   + (f" ({limit.group(1)}) for {limit.group(2)}" if limit else "") + " is used up")
+        if wait and any(wait.groups()):
+            summary += f"; resets in {_wait_text(wait)}"
+        return f"{type(exc).__name__}: {summary}"
+    return f"{type(exc).__name__}: {text[:300]}"
 
 
 def _ms(started):

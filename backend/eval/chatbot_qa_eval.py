@@ -10,7 +10,7 @@ Run from the backend folder:
     python eval/chatbot_qa_eval.py run real      # needs CHATBOT_URL in .env
     python eval/chatbot_qa_eval.py compare
 """
-import argparse, json, os, sys, time
+import argparse, json, os, re, sys, time
 from pathlib import Path
 
 import numpy as np
@@ -52,6 +52,14 @@ def ask_gemini(system, payload, retries=4):
                         'response_mime_type': 'application/json'})
             return json.loads(resp.text)
         except Exception as e:
+            text = str(e)
+            if 'RESOURCE_EXHAUSTED' in text and ('PerDay' in text or 'per day' in text):
+                # A daily limit resets in hours: retrying in seconds would only wait and fail again.
+                found = re.search(r'retry in (?:(\d+)h)?(?:(\d+)m(?!s))?', text)
+                when = (f"{int(found.group(1) or 0)}h{int(found.group(2) or 0):02d}m" if found and any(found.groups())
+                        else 'a few hours')
+                raise RuntimeError(f"The judge's daily request limit for {MODEL} is used up; it resets in about "
+                                   f"{when}. Run the same command then: it continues from here.")
             wait = 10 * 2 ** attempt
             print(f'  attempt {attempt + 1} failed ({str(e)[:60]}), retrying in {wait}s')
             time.sleep(wait)

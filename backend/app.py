@@ -338,6 +338,16 @@ def api_support_metrics():
     return jsonify(tracing.metrics(days=max(1, min(days, 90))))
 
 
+@app.route("/api/support/guard", methods=["GET"])
+def api_support_guard():
+    """Admin: what the guardrails did: attempts flagged, replies blocked, and the messages involved."""
+    try:
+        days = int(request.args.get("days", 7))
+    except ValueError:
+        days = 7
+    return jsonify(tracing.guard_events(days=max(1, min(days, 90))))
+
+
 @app.route("/api/overview", methods=["GET"])
 def api_overview():
     """Admin home: last 30 days at a glance, top sellers, items needing attention, recent orders."""

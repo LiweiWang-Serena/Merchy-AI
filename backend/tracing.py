@@ -335,6 +335,48 @@ ALERT_DEFAULTS = {
 }
 
 
+def guard_events(conn=None, days=7, limit=50):
+    """What the guardrails did in the last `days`: attempts flagged and replies blocked, newest first, each with
+    the customer's message, the reply that was sent and, for a block, what the model wrote instead."""
+    own = conn is None
+    if own:
+        import db
+        conn = db.get_connection()
+    since = (datetime.now() - timedelta(days=days)).strftime(FMT)
+    try:
+        rows = conn.execute("SELECT conversation_id, message_id, created_at, details_json FROM support_traces "
+                            "WHERE created_at >= ? AND details_json LIKE ? ORDER BY id DESC",
+                            (since, '%"guard_%')).fetchall()
+        flagged = blocked = 0
+        flag_kinds, block_kinds, events = {}, {}, []
+        for r in rows:
+            details = json.loads(r["details_json"] or "{}")
+            flags, blocks = details.get("guard_flags") or [], details.get("guard_blocked") or []
+            if not (flags or blocks):
+                continue
+            flagged, blocked = flagged + bool(flags), blocked + bool(blocks)
+            for kind in flags:
+                flag_kinds[kind] = flag_kinds.get(kind, 0) + 1
+            for kind in blocks:
+                block_kinds[kind] = block_kinds.get(kind, 0) + 1
+            if len(events) < limit:
+                asked = conn.execute("SELECT content FROM support_messages WHERE conversation_id = ? AND "
+                                     "role = 'customer' AND id < ? ORDER BY id DESC LIMIT 1",
+                                     (r["conversation_id"], r["message_id"] or 10 ** 12)).fetchone()
+                sent = conn.execute("SELECT content FROM support_messages WHERE id = ?",
+                                    (r["message_id"],)).fetchone() if r["message_id"] else None
+                events.append({"created_at": r["created_at"], "conversation_id": r["conversation_id"],
+                               "flags": flags, "blocked": blocks,
+                               "customer_message": (asked["content"] if asked else "")[:400],
+                               "reply": (sent["content"] if sent else "")[:400],
+                               "model_reply": details.get("blocked_reply", "") if blocks else ""})
+        return {"days": days, "flagged": flagged, "blocked": blocked, "flag_kinds": flag_kinds,
+                "block_kinds": block_kinds, "events": events}
+    finally:
+        if own:
+            conn.close()
+
+
 def _setting(name):
     try:
         return float(os.environ.get(name, "").strip() or ALERT_DEFAULTS[name])

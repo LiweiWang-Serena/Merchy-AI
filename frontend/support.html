@@ -255,6 +255,14 @@
   .metric .k { font-size: 12px; color: var(--dim); }
   .metric.bad { border-color: rgba(179,38,30,.35); }
   .metric.bad .v { color: var(--alert); }
+  .guard-table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 10px; }
+  .guard-table th, .guard-table td { padding: 8px; border-bottom: 1px solid var(--blue-line); text-align: left;
+    vertical-align: top; overflow-wrap: anywhere; }
+  .guard-table td:first-child, .guard-table td:last-child { white-space: nowrap; overflow-wrap: normal; }
+  .guard-tag { display: inline-block; margin: 0 4px 4px 0; padding: 1px 7px; border-radius: 10px; font-size: 12px;
+    background: var(--blue-wash); color: var(--blue-deep); }
+  .guard-tag.blocked { background: #fdecea; color: #8a1c1c; }
+  .guard-note { font-size: 12px; color: var(--alert); margin-bottom: 2px; }
   .bubble .meta { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: baseline; gap: 2px 10px; margin-top: 6px; }
   .bubble .meta .trace { margin-top: 0; }
   .review { margin-top: 4px; }
@@ -314,6 +322,12 @@
     <p class="hint" id="metrics-by-prompt" hidden></p>
     <div class="trends" id="trends"></div>
     <p class="hint">From the trace of each AI reply, the customers' thumbs in the chat and your scores in the Inbox.</p>
+    <h2>Guardrails <span class="muted" id="guard-period">(last 7 days)</span></h2>
+    <div class="metrics" id="guard-metrics"><p class="hint">Loading…</p></div>
+    <p class="hint" id="guard-kinds" hidden></p>
+    <div id="guard-events"></div>
+    <p class="hint">A flagged message got an extra reminder in the AI's instructions. A blocked reply was replaced before
+      the customer saw it; what the model wrote is kept here for you.</p>
     <h2>How to score the AI's answers</h2>
     <dl class="rubric" id="rubric"></dl>
     <p class="hint">For a 3 or lower, write the answer you'd want: the assistant follows it as an example from then on.</p>
@@ -754,6 +768,45 @@ function renderMetrics(m) {
 
 async function loadMetrics() {
   try { renderMetrics(await call(`/support/metrics?days=${metricsDays}`)); } catch { /* keep the last numbers */ }
+  loadGuard();
+}
+
+// What the guardrails did: attempts flagged before the model saw them, replies blocked before the customer did.
+const GUARD_NAMES = {
+  instruction_override: "changing the rules", prompt_extraction: "asking for the instructions",
+  fake_authority: "claiming authority", hidden_markup: "hidden markup",
+  promises_discount: "a discount", claims_refund_done: "a refund said to be done",
+  external_link: "a link to another site", reveals_instructions: "copied instructions",
+};
+const guardName = kind => GUARD_NAMES[kind] || kind;
+
+function renderGuard(g) {
+  $("guard-period").textContent = `(last ${g.days} days)`;
+  $("guard-metrics").innerHTML = [["Attempts flagged", num(g.flagged), false], ["Replies blocked", num(g.blocked), g.blocked > 0]]
+    .map(([k, v, bad]) => `<div class="metric${bad ? " bad" : ""}"><div class="v">${esc(v)}</div><div class="k">${esc(k)}</div></div>`)
+    .join("");
+  const kinds = [...Object.entries(g.flag_kinds).map(([k, n]) => `${guardName(k)}: ${n}`),
+                 ...Object.entries(g.block_kinds).map(([k, n]) => `blocked for ${guardName(k)}: ${n}`)];
+  $("guard-kinds").hidden = !kinds.length;
+  $("guard-kinds").textContent = kinds.join(" · ");
+  $("guard-events").innerHTML = !g.events.length ? `<p class="hint">Nothing flagged or blocked in this period.</p>`
+    : `<table class="guard-table"><thead><tr><th>When</th><th>What happened</th><th>The customer wrote</th>
+        <th>The AI's reply</th><th></th></tr></thead><tbody>${g.events.map(e => `<tr>
+        <td>${esc(e.created_at)}</td>
+        <td>${e.flags.map(k => `<span class="guard-tag">${esc(guardName(k))}</span>`).join("")}${
+             e.blocked.map(k => `<span class="guard-tag blocked">blocked: ${esc(guardName(k))}</span>`).join("")}</td>
+        <td>${esc(e.customer_message)}</td>
+        <td>${e.blocked.length ? `<div class="guard-note">Not sent. The model wrote:</div>${esc(e.model_reply)}`
+                               : esc(e.reply)}</td>
+        <td><button class="secondary" type="button" data-open="${esc(e.conversation_id)}">Open</button></td></tr>`).join("")}
+      </tbody></table>`;
+  $("guard-events").querySelectorAll("[data-open]").forEach(b => {
+    b.onclick = () => { showSection("inbox"); openConversation(b.dataset.open); };
+  });
+}
+
+async function loadGuard() {
+  try { renderGuard(await call(`/support/guard?days=${metricsDays}`)); } catch { /* keep the last list */ }
 }
 
 // Alerts sit above the tabs, so they're seen from the Inbox too.
