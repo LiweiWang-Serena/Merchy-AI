@@ -50,6 +50,7 @@ from datetime import datetime
 import db
 import notifications
 from escalation import reports_problem
+import guard
 import retrieval
 import storefront
 import tracing
@@ -876,11 +877,23 @@ def chat(conversation_id, message, context_sku=None):
             system = build_system_prompt(settings, knowledge, examples, version) + listing
             if waiting:
                 system += WAITING_NOTE
+            flags = guard.scan_message(message)               # an attempt to change or reveal the instructions
+            if flags:
+                system += guard.NOTE
+                trace.details["guard_flags"] = flags
             trace.set_prompt(version, system)
             reply, mode = _answer(client, system, history, message, conversation_id, knowledge), "ai"
             reply, fixed = tidy_links(reply)
             if fixed:
                 trace.details["fixed_links"] = fixed
+            # A reply that breaks the store's rules never reaches the customer; the team sees it in the trace.
+            problems = guard.check_reply(reply, instructions=_rules_text(version),
+                                         allowed_texts=[k["content"] for k in knowledge] + [listing]
+                                         + [str(v) for v in settings.values()])
+            if problems:
+                trace.details["guard_blocked"] = problems
+                trace.details["blocked_reply"] = tracing.mask(reply)[:400]
+                reply = guard.SAFE_REPLY_HANDED if _handed_off(conversation_id) else guard.SAFE_REPLY
         if mode == "offline":
             trace.status, trace.provider = "offline", "offline"
 
@@ -905,6 +918,12 @@ def chat(conversation_id, message, context_sku=None):
 
 
 _FULL_PRODUCT_LINK = re.compile(r"https?://[^\s()\[\]<>\"']+?(/product\?sku=[A-Za-z0-9._-]+)")
+
+
+def _rules_text(version):
+    """The instructions themselves (not the store's articles, which replies may quote): what a reply mustn't copy."""
+    rules = PROMPT_RULES.get(version, PROMPT_RULES[PROMPT_VERSION])
+    return "\n".join(rules) + WAITING_NOTE + guard.NOTE
 
 
 def tidy_links(text):
