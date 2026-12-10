@@ -18,11 +18,14 @@ state, so the agent can follow up ("which one?" / "the Honda one").
 The checkpointer is PostgreSQL when DATABASE_URL points there (one store for every gunicorn worker), else
 SQLite next to the app's database, else memory (tests, or without the checkpoint packages).
 """
+import csv
+import io
 import json
 import logging
 import operator
 import os
 import sqlite3
+import re
 import threading
 import time
 import uuid
@@ -47,7 +50,9 @@ HISTORY_SHOWN = 12         # earlier team messages and replies the planner sees
 
 
 class AgentState(TypedDict, total=False):
-    channel: str                                 # "customer" (the chat window) or "team" (the admin page)
+    channel: str                                 # "customer" (the chat window), "team" (the admin page) or "file"
+    filename: str                                # an uploaded file's name (channel "file")
+    skip: list                                   # changes of a batch the person left unticked ("SKU:field")
     message: str
     conversation_id: Optional[str]
     context_sku: Optional[str]
@@ -115,8 +120,82 @@ def set_stock(sku: str, quantity: int) -> str:
     return f"The stock of {sku} is now {quantity} (was {shown})."
 
 
-READ_TOOLS = {t.name: t for t in (find_products,)}
-WRITE_TOOLS = {t.name: t for t in (set_price, set_stock)}
+MAX_BATCH = 200          # changes in one batch; more, and the team is asked to narrow it down
+MAX_FILE_CHARS = 200_000
+TITLE_LIMIT = 80         # eBay's limit for a title: a longer one is flagged in the preview
+
+
+def _title_matches(text):
+    """Products whose title contains the text, in any case, by SKU."""
+    pattern = "%" + text.lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+    conn = db.get_connection()
+    try:
+        return [dict(r) for r in conn.execute(
+            "SELECT sku, title, price, inventory_qty FROM products WHERE LOWER(title) LIKE ? ESCAPE '\\' ORDER BY sku",
+            (pattern,))]
+    finally:
+        conn.close()
+
+
+@tool
+def count_products(text: str) -> dict:
+    """Count the products whose title contains this text (any case). Returns the count and up to 5 examples."""
+    found = _title_matches(text.strip())
+    return {"text": text, "count": len(found), "examples": [f"{p['sku']}: {p['title']}" for p in found[:5]]}
+
+
+@tool
+def rename_products(find: str, replace: str) -> list:
+    """Replace text in the title of every product whose title contains it (any case). The team sees every
+    product's old and new title first; nothing changes until a person approves."""
+    return _rename_changes(find, replace)
+
+
+def _rename_changes(find, replace):
+    pattern, changes = re.compile(re.escape(find), re.I), []
+    for p in _title_matches(find):
+        new = re.sub(r"\s+", " ", pattern.sub(lambda m: replace, p["title"])).strip()
+        if new != p["title"]:
+            changes.append(_change(p, "title", p["title"], new))
+    return changes
+
+
+def _change(product, field, old, new):
+    """One row of a batch, with a warning the preview shows in red."""
+    warning = ""
+    if field == "price":
+        old_price = float(old) if old is not None else None
+        if new < 1:
+            warning = "under $1"
+        elif old_price and new < old_price / 2:
+            warning = "more than half off"
+        elif old_price and new > old_price * 2:
+            warning = "more than doubles"
+    elif field == "stock" and new == 0:
+        warning = "out of stock"
+    elif field == "title" and len(new) > TITLE_LIMIT:
+        warning = f"over {TITLE_LIMIT} characters"
+    return {"sku": product["sku"], "title": product["title"], "field": field, "old": old, "new": new,
+            "warning": warning}
+
+
+def _counted(changes):
+    """'2 prices, 1 title': how many of each kind of change."""
+    parts = []
+    for field, one, many in (("price", "price", "prices"), ("stock", "stock count", "stock counts"),
+                             ("title", "title", "titles")):
+        n = sum(c["field"] == field for c in changes)
+        if n:
+            parts.append(f"{n} {one if n == 1 else many}")
+    return ", ".join(parts)
+
+
+def change_key(change):
+    return f"{change['sku']}:{change['field']}"
+
+
+READ_TOOLS = {t.name: t for t in (find_products, count_products)}
+WRITE_TOOLS = {t.name: t for t in (set_price, set_stock, rename_products)}
 
 
 def _money(value):
@@ -140,10 +219,12 @@ PLANNER_SYSTEM = """You help the team of {store} run the store from its admin pa
 {tools}
 Rules:
 - Use find_products whenever you don't know a product's exact SKU. Never guess a SKU.
-- A change (set_price or set_stock) is for exactly one product and one value. If the instruction is unclear, or
-  matches several products, ask one short question instead.
+- set_price and set_stock change exactly one product and one value. If the instruction is unclear, or matches
+  several products, ask one short question instead.
+- To change text in many products' titles at once, use rename_products; count_products tells how many titles
+  contain a text, so use it when the team asks how many. The team sees every product before anything changes.
 - You can't do what these tools don't cover (orders, refunds, eBay listings): say so.
-- When the product and the new value are clear, call set_price or set_stock right away. The app shows the
+- When the product and the new value are clear, call set_price, set_stock or rename_products right away. The app shows the
   change to the team with Approve and Reject buttons, and nothing changes until they press one, so don't ask
   for approval or confirmation in a reply, and never say a change is done.
 Reply with JSON only. A tool call: {{"tool": "<name>", "args": {{...}}}}
@@ -199,7 +280,8 @@ PLANNER = gemini_planner
 # ---------------------------------------------------------------------------
 
 def route(state):
-    return {"route": "operations" if state.get("channel") == "team" else "support"}
+    channel = state.get("channel")
+    return {"route": "operations" if channel == "team" else "check_file" if channel == "file" else "support"}
 
 
 def support(state):
@@ -235,9 +317,93 @@ def operations(state, config):
     return {"proposal": None, "reply": reply, "history": [f"Team: {message}", f"Assistant: {reply}"]}
 
 
+FILE_COLUMNS = {"sku": "sku", "price": "price", "new price": "price", "new_price": "price",
+                "stock": "stock", "quantity": "stock", "qty": "stock", "new stock": "stock",
+                "title": "title", "new title": "title", "new_title": "title"}
+
+
+def read_changes_file(text):
+    """The changes a CSV asks for, and every problem with it. Columns: sku, and any of price, stock, title.
+    Values already in the store are left out; a file with any problem is sent back whole."""
+    reader = csv.DictReader(io.StringIO((text or "").lstrip("\ufeff")))
+    columns = {name: FILE_COLUMNS.get((name or "").strip().lower()) for name in (reader.fieldnames or [])}
+    if "sku" not in columns.values():
+        return [], ["The file needs a 'sku' column."]
+    if not {"price", "stock", "title"} & set(columns.values()):
+        return [], ["Add at least one column to change: price, stock or title."]
+    changes, problems, seen = [], [], set()
+    for line, raw in enumerate(reader, start=2):
+        row = {columns[k]: (v or "").strip() for k, v in raw.items() if columns.get(k)}
+        if not any(row.values()):
+            continue
+        sku = row.get("sku", "")
+        if not sku:
+            problems.append(f"Line {line}: no SKU.")
+            continue
+        if sku in seen:
+            problems.append(f"Line {line}: {sku} appears twice.")
+            continue
+        seen.add(sku)
+        product = storefront.get_product(sku)
+        if not product:
+            problems.append(f"Line {line}: there's no product with SKU {sku}.")
+            continue
+        if row.get("price"):
+            try:
+                price = round(float(row["price"].replace("$", "").replace(",", "")), 2)
+            except ValueError:
+                problems.append(f"Line {line}: '{row['price']}' isn't a price.")
+            else:
+                if not 0 < price < 100_000:
+                    problems.append(f"Line {line}: a price must be more than $0 and under $100,000.")
+                elif product["price"] is None or round(float(product["price"]), 2) != price:
+                    changes.append(_change(product, "price", product["price"], price))
+        if row.get("stock"):
+            try:
+                stock = float(row["stock"])
+                if not stock.is_integer() or stock < 0:
+                    raise ValueError
+                stock = int(stock)
+            except ValueError:
+                problems.append(f"Line {line}: stock must be a whole number, 0 or more (got '{row['stock']}').")
+            else:
+                if stock != int(product["inventory_qty"] or 0):
+                    changes.append(_change(product, "stock", int(product["inventory_qty"] or 0), stock))
+        if row.get("title"):
+            title = re.sub(r"\s+", " ", row["title"]).strip()
+            if title != product["title"]:
+                changes.append(_change(product, "title", product["title"], title))
+        if len(changes) > MAX_BATCH:
+            problems.append(f"More than {MAX_BATCH} changes: split the file.")
+            break
+    return changes, problems
+
+
+def check_file(state, config):
+    name = state.get("filename") or "the file"
+    changes, problems = read_changes_file(state["message"])
+    proposal, reply = None, ""
+    if problems:
+        shown = "\n".join(f"- {p}" for p in problems[:10])
+        more = f"\n- and {len(problems) - 10} more" if len(problems) > 10 else ""
+        reply = f"{name} wasn't applied. Fix these and upload it again:\n{shown}{more}"
+    elif not changes:
+        reply = f"Nothing to change: every value in {name} is already the store's."
+    else:
+        try:
+            proposal = _batch_proposal(changes, config["configurable"]["thread_id"], state.get("staff", ""),
+                                       f"uploaded {name}", f"Apply {name}: {len(changes)} changes ({_counted(changes)}).")
+            reply = proposal["summary"]
+        except ValueError as e:
+            reply = f"{name} wasn't applied: {e}."
+    return {"proposal": proposal, "reply": reply, "history": [f"Team: uploaded {name}", f"Assistant: {reply}"]}
+
+
 def approval(state):
-    decision = interrupt({"proposal": state["proposal"]})       # the graph waits here for a person
-    return {"decision": "approve" if str(decision).strip().lower() in ("approve", "approved", "yes") else "reject"}
+    answer = interrupt({"proposal": state["proposal"]})         # the graph waits here for a person
+    decision, skip = (answer.get("decision"), answer.get("skip") or []) if isinstance(answer, dict) else (answer, [])
+    return {"decision": "approve" if str(decision).strip().lower() in ("approve", "approved", "yes") else "reject",
+            "skip": [str(k) for k in skip]}
 
 
 def apply(state):
@@ -245,6 +411,22 @@ def apply(state):
     if state.get("decision") != "approve":
         _decide(proposal["action_id"], "rejected", "Rejected by the team.")
         reply = f"Cancelled: {proposal['summary']}"
+    elif proposal["tool"] == "batch":
+        skip = set(state.get("skip") or [])
+        chosen = [c for c in proposal["changes"] if change_key(c) not in skip]
+        if not chosen:
+            _decide(proposal["action_id"], "rejected", "Nothing was selected.")
+            reply = "Nothing was selected, so nothing changed."
+        else:
+            try:
+                result = _apply_batch(chosen)
+                if skip:
+                    result += f" Left out {len(proposal['changes']) - len(chosen)} unticked."
+                _decide(proposal["action_id"], "applied", result)
+                reply = f"Done. {result}"
+            except Exception as e:
+                _decide(proposal["action_id"], "failed", f"Nothing was changed: {e}")
+                reply = f"That didn't work, so nothing was changed: {e}"
     else:
         try:
             result = WRITE_TOOLS[proposal["tool"]].invoke(proposal["args"])
@@ -259,15 +441,18 @@ def apply(state):
 def build():
     graph = StateGraph(AgentState)
     for name, node in (("route", route), ("support", support), ("operations", operations),
-                       ("approval", approval), ("apply", apply)):
+                       ("check_file", check_file), ("approval", approval), ("apply", apply)):
         graph.add_node(name, node)
     graph.add_edge(START, "route")
     # The branch names ("customer", "team", ...) are what the diagram writes on each arrow.
-    graph.add_conditional_edges("route", lambda s: "team" if s["route"] == "operations" else "customer",
-                                {"customer": "support", "team": "operations"})
+    graph.add_conditional_edges("route", lambda s: {"operations": "team", "check_file": "file upload"}.get(
+                                    s["route"], "customer"),
+                                {"customer": "support", "team": "operations", "file upload": "check_file"})
     graph.add_edge("support", END)
     graph.add_conditional_edges("operations", lambda s: "change proposed" if s.get("proposal") else "no change",
                                 {"change proposed": "approval", "no change": END})
+    graph.add_conditional_edges("check_file", lambda s: "changes found" if s.get("proposal") else "no changes",
+                                {"changes found": "approval", "no changes": END})
     graph.add_edge("approval", "apply")
     graph.add_edge("apply", END)
     return graph
@@ -287,6 +472,15 @@ def _propose(name, args, thread_id, staff, instruction):
         args = WRITE_TOOLS[name].args_schema.model_validate(args).model_dump()
     except Exception as e:
         raise ValueError(f"the arguments don't fit: {e}")
+    if name == "rename_products":
+        find, new = str(args["find"]).strip(), str(args["replace"])
+        if not find:
+            raise ValueError("say which text in the titles to replace")
+        changes = _rename_changes(find, new)
+        if not changes:
+            raise ValueError(f"no product title contains '{find}'; check it with count_products")
+        return _batch_proposal(changes, thread_id, staff, instruction,
+                               f"Rename {len(changes)} products: '{find}' becomes '{new}' in their titles.")
     product = storefront.get_product(str(args["sku"]))
     if not product:
         raise ValueError(f"there's no product with SKU {args['sku']}; look it up with find_products")
@@ -310,6 +504,52 @@ def _propose(name, args, thread_id, staff, instruction):
     finally:
         conn.close()
     return {"action_id": action_id, "tool": name, "args": args, "summary": summary, "sku": product["sku"]}
+
+
+def _batch_proposal(changes, thread_id, staff, instruction, summary):
+    """Many changes for one decision: logged as one action, applied together or not at all."""
+    if len(changes) > MAX_BATCH:
+        raise ValueError(f"that's {len(changes)} changes, more than {MAX_BATCH} at once; narrow it down")
+    empty = [c["sku"] for c in changes if c["field"] == "title" and not str(c["new"]).strip()]
+    if empty:
+        raise ValueError(f"that would leave {len(empty)} titles empty (for example {empty[0]})")
+    conn = db.get_connection()
+    try:
+        action_id = db.insert_returning_id(
+            conn, "INSERT INTO ops_actions (thread_id, staff, instruction, tool, args_json, summary, status, created_at) "
+                  "VALUES (?, ?, ?, 'batch', ?, ?, 'pending', ?)",
+            (thread_id, staff or None, instruction[:500], json.dumps({"changes": changes}), summary, _now()))
+        conn.commit()
+    finally:
+        conn.close()
+    return {"action_id": action_id, "tool": "batch", "args": {"changes": len(changes)}, "summary": summary,
+            "changes": changes}
+
+
+def _apply_batch(changes):
+    """Every change in one transaction: if one fails, none is kept."""
+    conn = db.get_connection()
+    try:
+        for c in changes:
+            if not conn.execute("SELECT 1 FROM products WHERE sku = ?", (c["sku"],)).fetchone():
+                raise ValueError(f"{c['sku']} is no longer in the store")
+            if c["field"] == "price":
+                conn.execute("UPDATE products SET price = ? WHERE sku = ?", (float(c["new"]), c["sku"]))
+            elif c["field"] == "title":
+                conn.execute("UPDATE products SET title = ? WHERE sku = ?", (str(c["new"]), c["sku"]))
+            else:
+                target = int(c["new"])
+                on_hand = conn.execute("SELECT COALESCE(SUM(quantity), 0) FROM inventory_movements WHERE sku = ?",
+                                       (c["sku"],)).fetchone()[0]
+                if target != on_hand:                    # an adjustment in the stock ledger, as for one product
+                    inventory.record_movement(c["sku"], "adjustment", target - on_hand, reference="operations batch",
+                                              note="Approved by the team", conn=conn)
+                else:
+                    conn.execute("UPDATE products SET inventory_qty = ? WHERE sku = ?", (target, c["sku"]))
+        conn.commit()
+    finally:
+        conn.close()                                     # without the commit, closing undoes everything
+    return f"Changed {len(changes)}: {_counted(changes)}."
 
 
 def _decide(action_id, status, result):
@@ -442,15 +682,34 @@ def team_message(message, thread_id=None, staff=""):
             "pending": state.values.get("proposal") if waiting else None, "path": path, "waiting_at": waiting}
 
 
-def decide(thread_id, decision):
-    """A person approves or rejects the change their thread is waiting on."""
+def upload_file(text, filename="", thread_id=None, staff=""):
+    """A CSV of changes from the admin page: checked, then shown for approval like any change."""
+    if not (text or "").strip():
+        raise ValueError("The file is empty.")
+    if len(text) > MAX_FILE_CHARS:
+        raise ValueError("The file is too large: split it into smaller files.")
+    thread_id = thread_id or uuid.uuid4().hex
+    config = {"configurable": {"thread_id": thread_id}}
+    graph = team_graph()
+    if graph.get_state(config).next:
+        raise ValueError("A change is waiting for your decision. Approve or reject it first.")
+    path, state = _run(graph, {"channel": "file", "message": text, "filename": (filename or "the file")[:120],
+                               "staff": staff}, config)
+    waiting = list(state.next)
+    return {"thread_id": thread_id, "reply": state.values.get("reply", ""),
+            "pending": state.values.get("proposal") if waiting else None, "path": path, "waiting_at": waiting}
+
+
+def decide(thread_id, decision, skip=None):
+    """A person approves or rejects the change their thread is waiting on; for a batch, `skip` lists the
+    changes they left unticked ("SKU:field")."""
     if decision not in ("approve", "reject"):
         raise ValueError("Decide with approve or reject.")
     config = {"configurable": {"thread_id": str(thread_id or "")}}
     graph = team_graph()
     if not graph.get_state(config).next:
         raise ValueError("Nothing is waiting for a decision there; it may have been decided already.")
-    path, state = _run(graph, Command(resume=decision), config)
+    path, state = _run(graph, Command(resume={"decision": decision, "skip": list(skip or [])}), config)
     return {"thread_id": thread_id, "reply": state.values.get("reply", ""), "pending": None,
             "path": path, "waiting_at": list(state.next)}
 
@@ -458,11 +717,12 @@ def decide(thread_id, decision):
 # How the admin page shows each node: a plain label, and who decides there (an AI agent, a person, or code).
 FLOW_NODES = {
     "__start__": ("A message comes in", "io"),
-    "route": ("Route by channel<br/><i>chat window or admin page</i>", "code"),
+    "route": ("Route by channel<br/><i>chat window, admin page or uploaded file</i>", "code"),
     "support": ("<b>Support agent</b><br/>replies to customers<br/>"
                 "<i>tools: search_products, get_product,<br/>check_order, request_human</i>", "agent"),
     "operations": ("<b>Operations agent</b><br/>carries out the team's instructions<br/>"
-                   "<i>tools: find_products, set_price, set_stock</i>", "agent"),
+                   "<i>tools: find_products, count_products,<br/>set_price, set_stock, rename_products</i>", "agent"),
+    "check_file": ("Check the uploaded file<br/><i>SKUs exist, values are valid</i>", "code"),
     "approval": ("<b>Staff approval</b><br/><i>Approve or Reject</i>", "human"),
     "apply": ("Apply or cancel the change", "code"),
     "__end__": ("Reply", "io"),

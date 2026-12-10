@@ -432,8 +432,9 @@ def record_sale_in_ledger(conn, sku, channel, quantity, unit_price, fee, referen
                               fee, reference, None, datetime.now().strftime(FMT)))
 
 
-def record_movement(sku, movement_type, quantity, unit_cost=None, reference=None, note=None):
-    """Records a purchase (stock received) or a manual adjustment."""
+def record_movement(sku, movement_type, quantity, unit_cost=None, reference=None, note=None, conn=None):
+    """Records a purchase (stock received) or a manual adjustment. Given a connection, it joins the
+    caller's transaction: nothing is committed or closed here, so several changes succeed or fail together."""
     if movement_type not in ("purchase", "adjustment"):
         raise ValueError("Type must be 'purchase' or 'adjustment'.")
     try:
@@ -458,7 +459,9 @@ def record_movement(sku, movement_type, quantity, unit_cost=None, reference=None
     reference = (reference or "").strip()[:120] or None
     note = (note or "").strip()[:120] or None
 
-    conn = get_connection()
+    own = conn is None
+    if own:
+        conn = get_connection()
     try:
         ensure_ledger_table(conn)
         if not conn.execute("SELECT 1 FROM products WHERE sku = ?", (sku,)).fetchone():
@@ -473,9 +476,11 @@ def record_movement(sku, movement_type, quantity, unit_cost=None, reference=None
         conn.execute(INSERT_SQL, (sku, movement_type, None, quantity, unit_cost, None, 0.0,
                                   reference, note, datetime.now().strftime(FMT)))
         conn.execute("UPDATE products SET inventory_qty = ? WHERE sku = ?", (new_on_hand, sku))
-        conn.commit()
+        if own:
+            conn.commit()
     finally:
-        conn.close()
+        if own:
+            conn.close()
     return {"sku": sku, "on_hand": new_on_hand}
 
 

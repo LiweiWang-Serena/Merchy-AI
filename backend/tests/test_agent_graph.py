@@ -213,7 +213,7 @@ def test_when_every_model_fails_the_planner_says_so(monkeypatch):
 
 def test_the_planner_is_told_to_propose_with_the_tool_not_ask_in_words():
     # The approval card is the confirmation: a reply asking "do you approve?" would make the team approve twice.
-    assert "call set_price or set_stock right away" in agent_graph.PLANNER_SYSTEM
+    assert "call set_price, set_stock or rename_products right away" in agent_graph.PLANNER_SYSTEM
     assert "don't ask\n  for approval or confirmation in a reply" in agent_graph.PLANNER_SYSTEM
 
 
@@ -237,4 +237,169 @@ def test_the_diagram_is_read_from_the_graph_and_shows_who_decides_each_step():
                   "approval --> apply", "apply --> __end__", "support --> __end__"):
         assert arrow in text
     assert "class support,operations agent" in text and "class approval human" in text
-    assert "class route,apply code" in text and "<b>Operations agent</b>" in text
+    assert "class route,check_file,apply code" in text and "<b>Operations agent</b>" in text
+    assert "route -.->|file upload| check_file" in text and "check_file -.->|changes found| approval" in text
+
+
+# ---------------------------------------------------------------------------
+# Batches: a CSV upload, or a rename across many titles. One decision, applied together or not at all.
+# ---------------------------------------------------------------------------
+
+def _cables():
+    conn = db.get_connection()
+    try:
+        conn.executemany("INSERT INTO products (sku, title, brand, description_html, images_json, price, "
+                         "inventory_qty, source_url) VALUES (?, ?, 'Paul Eagle', '', '[]', ?, ?, '')",
+                         [("MOTO-BRK-180", "Rear Brake Cable 180cm", 20.0, 4),
+                          ("THR-H", "Throttle cable for Honda", 12.0, 3),
+                          ("CL-100", "Clutch Cable, 100% steel", 15.0, 6)])
+        conn.commit()
+    finally:
+        conn.close()
+    for sku, quantity in (("MOTO-BRK-180", 4), ("THR-H", 3), ("CL-100", 6)):
+        inventory.record_movement(sku, "adjustment", quantity, reference="opening count")
+
+
+def _titles():
+    conn = db.get_connection()
+    try:
+        return {r["sku"]: r["title"] for r in conn.execute("SELECT sku, title FROM products")}
+    finally:
+        conn.close()
+
+
+def _actions():
+    conn = db.get_connection()
+    try:
+        return [dict(r) for r in conn.execute("SELECT tool, status, result FROM ops_actions ORDER BY id")]
+    finally:
+        conn.close()
+
+
+def test_the_agent_counts_then_renames_and_the_team_sees_every_title_before_anything_changes(monkeypatch):
+    planner = _setup(monkeypatch, {"tool": "count_products", "args": {"text": "cable"}},
+                     {"tool": "rename_products", "args": {"find": "cable", "replace": "fit in cable"}})
+    with temp_database():
+        _products()
+        _cables()
+        before = _titles()
+        first = agent_graph.team_message("Rename every product with cable in its name to fit in cable")
+        assert '"count": 3' in planner.seen[1][-1]                     # it counted first, and saw the answer
+        pending = first["pending"]
+        assert pending["tool"] == "batch" and first["waiting_at"] == ["approval"]
+        assert {c["sku"]: c["new"] for c in pending["changes"]} == {
+            "CL-100": "Clutch fit in cable, 100% steel", "MOTO-BRK-180": "Rear Brake fit in cable 180cm",
+            "THR-H": "Throttle fit in cable for Honda"}
+        assert _titles() == before                                      # nothing yet
+        done = agent_graph.decide(first["thread_id"], "approve")
+        after = _titles()
+    assert done["reply"] == "Done. Changed 3: 3 titles."
+    assert after["THR-H"] == "Throttle fit in cable for Honda" and after["CARB-H"] == before["CARB-H"]
+
+
+def test_unticked_rows_are_left_out_and_the_rest_change_together(monkeypatch):
+    _setup(monkeypatch)
+    csv_text = ("sku,price,stock,title\n"
+                "CARB-H,30,,\n"
+                "CARB-Y,,0,\n"
+                "MOTO-BRK-180,,,Rear Brake Cable 180 cm (fits most ATVs)\n")
+    with temp_database():
+        _products()
+        _cables()
+        first = agent_graph.upload_file(csv_text, "changes.csv", staff="Liwei")
+        rows = {agent_graph.change_key(c): c for c in first["pending"]["changes"]}
+        assert set(rows) == {"CARB-H:price", "CARB-Y:stock", "MOTO-BRK-180:title"}
+        assert rows["CARB-Y:stock"]["warning"] == "out of stock" and rows["CARB-H:price"]["warning"] == ""
+        assert first["path"] == ["route", "check_file"] and first["waiting_at"] == ["approval"]
+        done = agent_graph.decide(first["thread_id"], "approve", skip=["CARB-Y:stock"])
+        carb_h, carb_y = _product("CARB-H"), _product("CARB-Y")
+        title = _titles()["MOTO-BRK-180"]
+        [action] = _actions()
+    assert done["reply"] == "Done. Changed 2: 1 price, 1 title. Left out 1 unticked."
+    assert carb_h["price"] == 30.0 and carb_y["inventory_qty"] == 2 and title.endswith("(fits most ATVs)")
+    assert action["tool"] == "batch" and action["status"] == "applied"
+
+
+def test_a_file_with_problems_is_sent_back_whole_with_every_problem_listed(monkeypatch):
+    _setup(monkeypatch)
+    csv_text = ("sku,price,stock\n"
+                "CARB-H,30,\n"              # fine on its own
+                "NOPE-1,10,\n"
+                "CARB-Y,abc,\n"
+                "THR-H,,-1\n"
+                "CARB-H,31,\n")
+    with temp_database():
+        _products()
+        _cables()
+        result = agent_graph.upload_file(csv_text, "bad.csv")
+        unchanged = _product("CARB-H")["price"]
+        logged = _actions()
+        no_sku = agent_graph.read_changes_file("name,price\nx,1\n")
+        nothing_to_change = agent_graph.read_changes_file("sku,colour\nCARB-H,red\n")
+    assert result["pending"] is None and result["path"] == ["route", "check_file"]
+    for expected in ("Line 3: there's no product with SKU NOPE-1", "Line 4: 'abc' isn't a price",
+                     "Line 5: stock must be a whole number", "Line 6: CARB-H appears twice"):
+        assert expected in result["reply"]
+    assert unchanged == 40.0 and logged == []
+    assert no_sku == ([], ["The file needs a 'sku' column."])
+    assert nothing_to_change == ([], ["Add at least one column to change: price, stock or title."])
+
+
+def test_if_one_change_fails_none_of_the_batch_is_kept(monkeypatch):
+    _setup(monkeypatch)
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("the disk is full")
+    with temp_database():
+        _products()
+        first = agent_graph.upload_file("sku,price,stock\nCARB-H,30,\nCARB-Y,,1\n", "two.csv")
+        monkeypatch.setattr(inventory, "record_movement", broken)        # the second change fails
+        done = agent_graph.decide(first["thread_id"], "approve")
+        price = _product("CARB-H")["price"]
+        [action] = _actions()
+    assert done["reply"].startswith("That didn't work, so nothing was changed")
+    assert price == 40.0                                                 # the first change was undone too
+    assert action["status"] == "failed" and "the disk is full" in action["result"]
+
+
+def test_count_and_rename_take_the_text_literally(monkeypatch):
+    _setup(monkeypatch)
+    with temp_database():
+        _products()
+        _cables()
+        percent = agent_graph.count_products.invoke({"text": "100%"})
+        underscore = agent_graph.count_products.invoke({"text": "_"})
+        any_case = agent_graph.count_products.invoke({"text": "CABLE"})
+    assert percent["count"] == 1 and percent["examples"] == ["CL-100: Clutch Cable, 100% steel"]
+    assert underscore["count"] == 0 and any_case["count"] == 3
+
+
+def test_a_batch_over_the_limit_is_refused_and_long_titles_are_flagged(monkeypatch):
+    _setup(monkeypatch)
+    monkeypatch.setattr(agent_graph, "MAX_BATCH", 2)
+    with temp_database():
+        _products()
+        _cables()
+        too_many = agent_graph.upload_file("sku,price\nCARB-H,30\nCARB-Y,31\nTHR-H,9\n", "many.csv")
+        long_title = agent_graph.upload_file("sku,title\nTHR-H," + "Throttle cable " * 7 + "\n", "long.csv")
+    assert too_many["pending"] is None and "More than 2 changes" in too_many["reply"]
+    [change] = long_title["pending"]["changes"]
+    assert change["warning"] == "over 80 characters"
+
+
+def test_the_upload_endpoint_is_for_the_team(monkeypatch):
+    import app as app_module
+    from tests.test_store_import import admin_client
+    _setup(monkeypatch)
+    with temp_database():
+        _products()
+        anonymous = app_module.app.test_client().post("/api/ops/upload", json={"csv": "sku,price\nCARB-H,30\n"})
+        client = admin_client()
+        sent = client.post("/api/ops/upload", json={"csv": "sku,price\nCARB-H,30\n", "filename": "p.csv"})
+        pending = sent.get_json()["pending"]
+        decided = client.post("/api/ops/decide", json={"thread_id": sent.get_json()["thread_id"],
+                                                       "decision": "approve", "skip": []})
+        price = _product("CARB-H")["price"]
+    assert anonymous.status_code == 401
+    assert sent.status_code == 200 and pending["changes"][0]["new"] == 30.0
+    assert decided.get_json()["reply"].startswith("Done.") and price == 30.0

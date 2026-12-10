@@ -195,6 +195,15 @@
   .ops-chat, .ops-side { border: 1px solid var(--blue-line); border-radius: 8px; padding: 12px; background: #fff; }
   .ops-side h2 { margin-top: 0; }
   .ops-log { min-height: 220px; max-height: 420px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; }
+  .ops-batch { max-height: 320px; overflow: auto; margin: 10px 0; border: 1px solid var(--blue-line); border-radius: 8px; }
+  .ops-batch table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  .ops-batch th, .ops-batch td { padding: 6px 8px; border-bottom: 1px solid var(--blue-line); text-align: left;
+    vertical-align: top; overflow-wrap: anywhere; }
+  .ops-batch thead th { position: sticky; top: 0; background: #fffaf0; }
+  .ops-batch td:nth-child(2) { white-space: nowrap; overflow-wrap: normal; }
+  .ops-warn { display: inline-block; margin-left: 4px; padding: 0 6px; border-radius: 4px; font-size: 12px;
+    color: #8a1c1c; background: #fdecea; }
+  .ops-file-hint { margin: 6px 0 0; }
   .ops-msg { max-width: 85%; padding: 8px 12px; border-radius: 10px; line-height: 1.4; white-space: pre-wrap; }
   .ops-msg.team { align-self: flex-end; background: var(--blue); color: #fff; }
   .ops-msg.assistant { align-self: flex-start; background: var(--blue-wash); color: var(--ink); }
@@ -385,11 +394,17 @@
         <div class="ops-log" id="ops-log" aria-live="polite"><p class="hint">It can look products up and change a price or a stock count.</p></div>
         <div class="ops-pending" id="ops-pending" hidden></div>
         <div class="ops-row">
-          <input id="ops-input" type="text" maxlength="1000" placeholder="Change a price or a stock count…"
+          <input id="ops-input" type="text" maxlength="1000" placeholder="Change prices, stock or titles…"
                  aria-label="Instruction for the operations assistant">
           <button class="primary" type="button" id="ops-send">Send</button>
         </div>
         <button class="secondary ops-new" type="button" id="ops-new">New thread</button>
+        <button class="secondary ops-new" type="button" id="ops-upload">Upload a CSV</button>
+        <input type="file" id="ops-file" accept=".csv,text/csv" hidden>
+        <p class="hint ops-file-hint">A CSV with a <code>sku</code> column and any of <code>price</code>, <code>stock</code>,
+          <code>title</code>: every row is checked, then shown here for approval, and the approved rows change together.
+          <a href="data:text/csv;charset=utf-8,sku%2Cprice%2Cstock%2Ctitle%0AMOTO-BRK-180%2C19.99%2C%2C%0A"
+             download="changes-template.csv">Template</a></p>
       </div>
       <div class="ops-side">
         <h2>How a message is handled</h2>
@@ -481,7 +496,7 @@ function flowClear(states = ["flow-active", "flow-running", "flow-waiting", "flo
 }
 
 const FLOW_NAMES = { route: "route", support: "support agent", operations: "operations agent",
-                     approval: "staff approval", apply: "apply or cancel" };
+                     check_file: "check the file", approval: "staff approval", apply: "apply or cancel" };
 
 function flowCaption(nodes, waitingAt) {
   const ran = nodes.filter(n => n !== "__start__").map(n => FLOW_NAMES[n] || n);
@@ -527,14 +542,42 @@ function opsLine(role, text) {
   log.scrollTop = log.scrollHeight;
 }
 
+// A batch (an uploaded file, or a rename across many titles): every change with a box to untick it.
+function batchTable(changes) {
+  const shown = (field, v) => v === null || v === undefined || v === "" ? "–"
+    : field === "price" ? `$${Number(v).toFixed(2)}` : esc(String(v));
+  return `<div class="ops-batch"><table><thead><tr>
+      <th><input type="checkbox" data-all checked aria-label="Select every change"></th>
+      <th>SKU</th><th>Change</th><th>From</th><th>To</th></tr></thead><tbody>${changes.map(c => `<tr>
+      <td><input type="checkbox" data-key="${esc(c.sku + ":" + c.field)}" checked aria-label="Apply ${esc(c.sku)} ${esc(c.field)}"></td>
+      <td>${esc(c.sku)}</td><td>${esc(c.field)}${c.warning ? `<span class="ops-warn">${esc(c.warning)}</span>` : ""}</td>
+      <td>${shown(c.field, c.old)}</td><td>${shown(c.field, c.new)}</td></tr>`).join("")}</tbody></table></div>`;
+}
+
 function opsPending(p) {
   const box = $("ops-pending");
-  $("ops-input").disabled = $("ops-send").disabled = Boolean(p);       // decide first, then the next instruction
+  $("ops-input").disabled = $("ops-send").disabled = $("ops-upload").disabled = Boolean(p);   // decide first
   if (!p) { box.hidden = true; box.innerHTML = ""; return; }
+  const batch = Array.isArray(p.changes);
   box.innerHTML = `<div class="ops-pending-head">Waiting for your approval</div><div>${esc(p.summary)}</div>
+    ${batch ? batchTable(p.changes) : ""}
     <div class="button-row"><button class="secondary" type="button" data-decide="reject">Reject</button>
       <button class="primary" type="button" data-decide="approve">Approve</button></div>`;
   box.hidden = false;
+  if (batch) {
+    const ticks = [...box.querySelectorAll("input[data-key]")], all = box.querySelector("input[data-all]");
+    const approve = box.querySelector('[data-decide="approve"]');
+    const count = () => {
+      const n = ticks.filter(t => t.checked).length;
+      approve.textContent = `Approve selected (${n})`;
+      approve.disabled = n === 0;
+      all.checked = n === ticks.length;
+      all.indeterminate = n > 0 && n < ticks.length;
+    };
+    ticks.forEach(t => { t.onchange = count; });
+    all.onchange = () => { ticks.forEach(t => { t.checked = all.checked; }); count(); };
+    count();
+  }
   box.querySelectorAll("[data-decide]").forEach(b => { b.onclick = () => opsDecide(b.dataset.decide); });
   box.querySelector('[data-decide="approve"]').focus();
 }
@@ -559,10 +602,11 @@ async function opsSend() {
 
 async function opsDecide(decision) {
   const buttons = $("ops-pending").querySelectorAll("button");
+  const skip = [...$("ops-pending").querySelectorAll("input[data-key]")].filter(t => !t.checked).map(t => t.dataset.key);
   buttons.forEach(b => { b.disabled = true; });
   flowNodes("approval").forEach(g => { g.classList.remove("flow-waiting"); g.classList.add("flow-running"); });
   try {
-    const r = await call("/ops/decide", { thread_id: opsThread, decision });
+    const r = await call("/ops/decide", { thread_id: opsThread, decision, skip });
     opsLine("assistant", r.reply);
     flowPlay(r.path || [], r.waiting_at || [], true);
     opsPending(null);
@@ -607,6 +651,24 @@ async function loadOpsFlow() {
 
 function loadOps() { loadOpsActions(); loadOpsFlow(); }
 $("ops-send").onclick = opsSend;
+$("ops-upload").onclick = () => $("ops-file").click();
+$("ops-file").onchange = async () => {
+  const file = $("ops-file").files[0];
+  $("ops-file").value = "";                         // the same file can be chosen again after fixing it
+  if (!file || $("ops-upload").disabled) return;
+  if (file.size > 200000) { note("The file is too large: split it into smaller files.", "error"); return; }
+  $("ops-upload").disabled = $("ops-send").disabled = true;
+  opsLine("team", `Uploaded ${file.name}`);
+  flowThinking(["__start__", "route"], "check_file");
+  try {
+    const r = await call("/ops/upload", { csv: await file.text(), filename: file.name, thread_id: opsThread });
+    opsThread = r.thread_id;
+    opsLine("assistant", r.reply);
+    opsPending(r.pending);
+    flowPlay(["__start__", ...(r.path || [])], r.waiting_at || []);
+    if (r.pending) loadOpsActions();
+  } catch (e) { note(e.message, "error"); opsPending(null); flowRun++; flowClear(); $("ops-path").textContent = ""; }
+};
 $("ops-input").onkeydown = e => { if (e.key === "Enter") opsSend(); };
 $("ops-new").onclick = () => {
   opsThread = null;

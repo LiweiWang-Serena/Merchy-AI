@@ -278,11 +278,20 @@ def api_ops_chat():
                                                  support_agent.get_settings()["staff_name"]))
 
 
+@app.route("/api/ops/upload", methods=["POST"])
+def api_ops_upload():
+    """Admin: a CSV of changes (sku, and any of price, stock, title), checked and shown for approval."""
+    body = request.get_json(silent=True) or {}
+    return _ops(lambda: agent_graph.upload_file(str(body.get("csv") or ""), str(body.get("filename") or ""),
+                                                body.get("thread_id"), support_agent.get_settings()["staff_name"]))
+
+
 @app.route("/api/ops/decide", methods=["POST"])
 def api_ops_decide():
-    """Admin: approve or reject the change a thread is waiting on."""
+    """Admin: approve or reject the change a thread is waiting on; for a batch, `skip` lists unticked rows."""
     body = request.get_json(silent=True) or {}
-    return _ops(lambda: agent_graph.decide(body.get("thread_id"), body.get("decision")))
+    skip = body.get("skip") if isinstance(body.get("skip"), list) else []
+    return _ops(lambda: agent_graph.decide(body.get("thread_id"), body.get("decision"), skip))
 
 
 @app.route("/api/ops/actions")
