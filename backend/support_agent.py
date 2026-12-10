@@ -1224,8 +1224,15 @@ def list_conversations(limit=100):
                        FROM support_messages m WHERE m.conversation_id = c.id ORDER BY m.id DESC LIMIT 1) AS last_by,
                       (SELECT COUNT(*) FROM support_messages m WHERE m.conversation_id = c.id AND m.role = 'customer'
                        AND m.id > COALESCE((SELECT MAX(s.id) FROM support_messages s
-                                            WHERE s.conversation_id = c.id AND s.role = 'assistant'), 0)) AS unread
-               FROM support_conversations c ORDER BY c.last_message_at DESC LIMIT ?""", (limit,)).fetchall()
+                                            WHERE s.conversation_id = c.id AND s.role = 'assistant'), 0)) AS unread,
+                      (SELECT content FROM support_messages m WHERE m.conversation_id = c.id
+                       ORDER BY m.id DESC LIMIT 1) AS last_message,
+                      (SELECT fact FROM support_memories f WHERE f.visitor_id = c.visitor_id AND f.kind = 'name'
+                       AND f.expires_at > ? ORDER BY f.updated_at DESC LIMIT 1) AS customer_name,
+                      (SELECT fact FROM support_memories f WHERE f.visitor_id = c.visitor_id
+                       AND f.kind IN ('vehicle', 'vehicle_mentioned') AND f.expires_at > ?
+                       ORDER BY CASE f.kind WHEN 'vehicle' THEN 0 ELSE 1 END, f.updated_at DESC LIMIT 1) AS vehicle
+               FROM support_conversations c ORDER BY c.last_message_at DESC LIMIT ?""", (_now(), _now(), limit)).fetchall()
     finally:
         conn.close()
     return [dict(r) for r in rows]

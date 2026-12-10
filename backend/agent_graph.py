@@ -730,7 +730,7 @@ FLOW_NODES = {
     "__end__": ("Reply", "io"),
 }
 FLOW_STYLES = {
-    "agent": "fill:#e8f0fb,stroke:#2f5d8a,stroke-width:2px,color:#16324f",
+    "agent": "fill:#f3f3f1,stroke:#000000,stroke-width:2px,color:#000000",
     "human": "fill:#fff3d6,stroke:#b07d1f,stroke-width:2px,color:#4a3510",
     "code": "fill:#f3f3f3,stroke:#9a9a9a,color:#333333",
     "io": "fill:#ffffff,stroke:#9a9a9a,color:#333333",

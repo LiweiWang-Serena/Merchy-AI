@@ -271,7 +271,8 @@ def for_customer(visitor_id):
     """What the chat window shows the customer: the facts, without internal ids beyond what forgetting needs."""
     if not valid(visitor_id):
         raise ValueError("That chat can't be recognised.")
-    return [{"id": f["id"], "text": CUSTOMER_TEXT.get(f["kind"], "{}").format(f["fact"])} for f in recall(visitor_id)]
+    return [{"id": f["id"], "kind": f["kind"], "fact": f["fact"], "text": CUSTOMER_TEXT.get(f["kind"], "{}").format(f["fact"])}
+            for f in recall(visitor_id)]
 
 
 def forget(visitor_id):

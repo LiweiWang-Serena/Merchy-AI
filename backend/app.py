@@ -185,7 +185,7 @@ def api_support_config():
     """Public: what the chat widget needs to greet the customer."""
     settings = support_agent.get_settings()
     return jsonify({"assistant_name": settings["assistant_name"], "greeting": settings["greeting"],
-                    "ai_ready": support_agent.ai_ready()})
+                    "store_name": settings["store_name"], "ai_ready": support_agent.ai_ready()})
 
 
 @app.route("/api/support/chat", methods=["POST"])

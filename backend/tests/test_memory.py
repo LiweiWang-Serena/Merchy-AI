@@ -132,3 +132,15 @@ def test_old_facts_expire():
         conn.close()
         left = _facts(ONE)
     assert set(left) == {"name", "vehicle"}
+
+
+def test_the_inbox_list_shows_the_remembered_name_and_vehicle():
+    with temp_database():
+        result = _first_visit()
+        with claude(FakeClaude(response("end_turn", text("Which vehicle?")))):
+            stranger = support_agent.chat(None, "Do you have pads?", visitor_id=OTHER)
+        listed = {c["id"]: c for c in support_agent.list_conversations()}
+    mine, theirs = listed[result["conversation_id"]], listed[stranger["conversation_id"]]
+    assert (mine["customer_name"], mine["vehicle"]) == ("John", "2015 Honda TRX250")
+    assert mine["last_message"] == "We have one in stock for $40."
+    assert theirs["customer_name"] is None and theirs["vehicle"] is None
