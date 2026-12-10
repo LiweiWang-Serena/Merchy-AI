@@ -11,3 +11,10 @@ anthropic>=0.40
 google-genai>=1.0
 numpy
 pandas
+# LangGraph assistants (agent_graph.py): the router, the operations agent and its approvals
+langgraph==1.3.0
+langchain-core==1.9.3
+# Where paused approvals are kept: PostgreSQL on the server, SQLite on a developer's machine
+langgraph-checkpoint-postgres==3.2.1
+langgraph-checkpoint-sqlite==3.1.3
+psycopg-pool==3.3.4

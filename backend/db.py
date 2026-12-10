@@ -163,6 +163,20 @@ SCHEMA = [
         review_score INTEGER)""",
     "CREATE INDEX IF NOT EXISTS idx_support_messages_conversation ON support_messages (conversation_id, id)",
     # One row per AI reply: which model answered, timing, tokens, tools, errors (tracing.py)
+    # Changes the operations assistant proposed on the admin page, and what became of each (agent_graph.py).
+    """CREATE TABLE IF NOT EXISTS ops_actions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        thread_id TEXT NOT NULL,
+        staff TEXT,
+        instruction TEXT NOT NULL,
+        tool TEXT NOT NULL,
+        args_json TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        result TEXT,
+        created_at TEXT NOT NULL,
+        decided_at TEXT
+    )""",
     """CREATE TABLE IF NOT EXISTS support_traces (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         conversation_id TEXT NOT NULL,
@@ -191,7 +205,7 @@ SCHEMA = [
 TABLES = ["products", "orders", "inventory_movements", "app_meta", "listings", "sync_log",
           "draft_listings", "product_references", "ebay_account", "ebay_pending_consent",
           "ebay_imported_lines", "support_knowledge", "support_conversations", "support_messages",
-          "support_traces"]
+          "support_traces", "ops_actions"]
 
 # Columns added after their table first shipped: databases created earlier
 # get them the next time the app starts. (table, column, type)

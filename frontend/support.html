@@ -189,6 +189,31 @@
   #msg:empty { display: none; }
 
   /* How the assistant is doing, and each answer's trace and scores */
+  /* Operations: the team's assistant, where every change waits for approval */
+  .ops { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(260px, 1fr); gap: 16px; margin-top: 12px; }
+  @media (max-width: 900px) { .ops { grid-template-columns: 1fr; } }
+  .ops-chat, .ops-side { border: 1px solid var(--blue-line); border-radius: 8px; padding: 12px; background: #fff; }
+  .ops-side h2 { margin-top: 0; }
+  .ops-log { min-height: 220px; max-height: 420px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; }
+  .ops-msg { max-width: 85%; padding: 8px 12px; border-radius: 10px; line-height: 1.4; white-space: pre-wrap; }
+  .ops-msg.team { align-self: flex-end; background: var(--blue); color: #fff; }
+  .ops-msg.assistant { align-self: flex-start; background: var(--blue-wash); color: var(--ink); }
+  .ops-pending { margin-top: 10px; border: 1px solid #e3c98a; background: #fff8e6; border-radius: 8px; padding: 10px 12px; }
+  .ops-pending-head { font-weight: 600; margin-bottom: 4px; }
+  .ops-pending .button-row { margin-top: 8px; gap: 8px; justify-content: flex-end; }
+  .ops-row { display: flex; gap: 8px; margin-top: 10px; }
+  .ops-row input { flex: 1; min-width: 0; padding: 9px 12px; border: 1px solid var(--blue-line); border-radius: 6px; font: inherit; }
+  .ops-new { margin-top: 8px; }
+  .ops-flow svg { max-width: 100%; height: auto; }
+  .ops-flow pre { white-space: pre-wrap; font-size: 12px; }
+  #page-operations > h2 { margin-top: 24px; }
+  .ops-actions-wrap { overflow-x: auto; }
+  .ops-actions { width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 13.5px; }
+  .ops-actions th, .ops-actions td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--blue-line); vertical-align: top; }
+  .ops-status { font: 600 11.5px var(--sans); border-radius: 3px; padding: 2px 7px; white-space: nowrap; }
+  .ops-status.applied { background: rgba(46,125,50,.12); color: #2e7d32; }
+  .ops-status.pending { background: rgba(140,100,24,.12); color: var(--brass); }
+  .ops-status.rejected, .ops-status.failed, .ops-status.expired { background: var(--row); color: var(--dim); }
   .metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; margin-top: 10px; }
   .metric { border: 1px solid var(--blue-line); border-radius: 6px; padding: 8px 12px; background: #fff; }
   .metric .v { font: 600 18px var(--sans); color: var(--ink); }
@@ -236,6 +261,8 @@
             aria-controls="page-quality" aria-selected="false" tabindex="-1">Quality</button>
     <button class="page-tab" type="button" role="tab" id="page-tab-knowledge" data-section="knowledge"
             aria-controls="page-knowledge" aria-selected="false" tabindex="-1">Knowledge</button>
+    <button class="page-tab" type="button" role="tab" id="page-tab-operations" data-section="operations"
+            aria-controls="page-operations" aria-selected="false" tabindex="-1">Operations</button>
   </nav>
 
   <section class="page-panel" id="page-quality" role="tabpanel" aria-labelledby="page-tab-quality" hidden>
@@ -323,6 +350,36 @@
       <p class="hint">It always says it's an AI assistant and offers a person, whatever the name and tone.</p>
     </div>
   </section>
+  <section class="page-panel" id="page-operations" role="tabpanel" aria-labelledby="page-tab-operations" hidden>
+    <p class="intro">Tell the operations assistant what to change, in plain words: “Lower the Honda TRX250 carburetor
+      to $35” or “We have 3 of CARB-Y left”. It looks the product up and proposes one change, and <strong>nothing
+      changes until you approve it</strong>. Customers' chat never reaches this assistant.</p>
+    <div class="ops">
+      <div class="ops-chat">
+        <div class="ops-log" id="ops-log" aria-live="polite"><p class="hint">It can look products up and change a price or a stock count.</p></div>
+        <div class="ops-pending" id="ops-pending" hidden></div>
+        <div class="ops-row">
+          <input id="ops-input" type="text" maxlength="1000" placeholder="Change a price or a stock count…"
+                 aria-label="Instruction for the operations assistant">
+          <button class="primary" type="button" id="ops-send">Send</button>
+        </div>
+        <button class="secondary ops-new" type="button" id="ops-new">New thread</button>
+      </div>
+      <div class="ops-side">
+        <h2>How a message is handled</h2>
+        <div class="ops-flow" id="ops-flow"><p class="hint">Loading…</p></div>
+        <p class="hint">Drawn from the LangGraph graph the app runs (agent_graph.py). Customer chat takes the support
+          branch; the team's instructions take the operations branch, where every change stops for approval.</p>
+      </div>
+    </div>
+    <h2>Recent changes</h2>
+    <div class="ops-actions-wrap">
+      <table class="ops-actions">
+        <thead><tr><th>When (UTC)</th><th>By</th><th>Change</th><th>Status</th></tr></thead>
+        <tbody id="ops-actions"><tr><td colspan="4" class="hint">None yet.</td></tr></tbody>
+      </table>
+    </div>
+  </section>
 </main>
 
 <script src="/static/ops.js"></script>
@@ -343,7 +400,7 @@ function note(text, kind = "") {
 
 // Page sections: Inbox (replying to customers), Quality (how the assistant is doing), Knowledge
 // (articles and settings). The section is kept in the address (#quality), so a refresh stays there.
-const SUPPORT_SECTIONS = ["inbox", "quality", "knowledge"];
+const SUPPORT_SECTIONS = ["inbox", "quality", "knowledge", "operations"];
 function showSection(name, focus) {
   if (!SUPPORT_SECTIONS.includes(name)) name = "inbox";
   for (const section of SUPPORT_SECTIONS) {
@@ -356,6 +413,7 @@ function showSection(name, focus) {
   if (focus) $(`page-tab-${name}`).focus();
   history.replaceState(null, "", location.pathname + location.search + (name === "inbox" ? "" : `#${name}`));
   if (name === "quality") loadMetrics();
+  if (name === "operations") loadOps();
 }
 document.querySelectorAll(".page-tab").forEach(t => {
   t.onclick = () => showSection(t.dataset.section);
@@ -365,6 +423,104 @@ document.querySelectorAll(".page-tab").forEach(t => {
     if (e.key === "ArrowLeft") showSection(SUPPORT_SECTIONS[(i + n - 1) % n], true);
   };
 });
+
+// ---- Operations: the team's assistant (agent_graph.py). Every change waits for approval. ----
+let opsThread = null, opsFlowDrawn = false;
+
+function opsLine(role, text) {
+  const log = $("ops-log"), hint = log.querySelector(".hint");
+  if (hint) hint.remove();
+  const line = document.createElement("div");
+  line.className = `ops-msg ${role}`;
+  line.textContent = text;
+  log.append(line);
+  log.scrollTop = log.scrollHeight;
+}
+
+function opsPending(p) {
+  const box = $("ops-pending");
+  $("ops-input").disabled = $("ops-send").disabled = Boolean(p);       // decide first, then the next instruction
+  if (!p) { box.hidden = true; box.innerHTML = ""; return; }
+  box.innerHTML = `<div class="ops-pending-head">Waiting for your approval</div><div>${esc(p.summary)}</div>
+    <div class="button-row"><button class="secondary" type="button" data-decide="reject">Reject</button>
+      <button class="primary" type="button" data-decide="approve">Approve</button></div>`;
+  box.hidden = false;
+  box.querySelectorAll("[data-decide]").forEach(b => { b.onclick = () => opsDecide(b.dataset.decide); });
+  box.querySelector('[data-decide="approve"]').focus();
+}
+
+async function opsSend() {
+  const input = $("ops-input"), text = input.value.trim();
+  if (!text || $("ops-send").disabled) return;
+  $("ops-send").disabled = true;
+  opsLine("team", text);
+  input.value = "";
+  try {
+    const r = await call("/ops/chat", { message: text, thread_id: opsThread });
+    opsThread = r.thread_id;
+    opsLine("assistant", r.reply);
+    opsPending(r.pending);
+    if (r.pending) loadOpsActions();
+  } catch (e) { note(e.message, "error"); opsPending(null); }
+  if (!$("ops-input").disabled) input.focus();
+}
+
+async function opsDecide(decision) {
+  const buttons = $("ops-pending").querySelectorAll("button");
+  buttons.forEach(b => { b.disabled = true; });
+  try {
+    const r = await call("/ops/decide", { thread_id: opsThread, decision });
+    opsLine("assistant", r.reply);
+    opsPending(null);
+    $("ops-input").focus();
+    loadOpsActions();
+  } catch (e) { note(e.message, "error"); buttons.forEach(b => { b.disabled = false; }); }
+}
+
+async function loadOpsActions() {
+  try {
+    const { actions } = await call("/ops/actions");
+    $("ops-actions").innerHTML = actions.length ? actions.map(a => `<tr><td>${esc(a.created_at)}</td>
+      <td>${esc(a.staff || "")}</td><td>${esc(a.summary)}${a.result && a.status !== "applied"
+        ? `<div class="hint">${esc(a.result)}</div>` : ""}</td>
+      <td><span class="ops-status ${esc(a.status)}">${esc(a.status)}</span></td></tr>`).join("")
+      : `<tr><td colspan="4" class="hint">None yet.</td></tr>`;
+  } catch (e) {
+    $("ops-actions").innerHTML = `<tr><td colspan="4" class="hint">${esc(e.message)}</td></tr>`;
+  }
+}
+
+async function loadOpsFlow() {
+  if (opsFlowDrawn) return;
+  const box = $("ops-flow");
+  let source = "";
+  try {
+    source = (await call("/ops/flow")).mermaid;
+    if (!window.mermaid) await new Promise((ok, fail) => {
+      const s = document.createElement("script");
+      s.src = "https://cdn.jsdelivr.net/npm/mermaid@10.9.1/dist/mermaid.min.js";
+      s.onload = ok; s.onerror = fail;
+      document.head.append(s);
+    });
+    window.mermaid.initialize({ startOnLoad: false, theme: "neutral" });
+    box.innerHTML = (await window.mermaid.render("ops-flow-svg", source)).svg;
+    opsFlowDrawn = true;
+  } catch (e) {
+    box.innerHTML = source ? `<p class="hint">The diagram needs the internet to draw. Its source:</p><pre>${esc(source)}</pre>`
+                           : `<p class="hint">${esc(e.message || "The diagram couldn't load.")}</p>`;
+  }
+}
+
+function loadOps() { loadOpsActions(); loadOpsFlow(); }
+$("ops-send").onclick = opsSend;
+$("ops-input").onkeydown = e => { if (e.key === "Enter") opsSend(); };
+$("ops-new").onclick = () => {
+  opsThread = null;
+  $("ops-log").innerHTML = "";
+  opsPending(null);
+  opsLine("assistant", "New thread. What would you like to change?");
+  $("ops-input").focus();
+};
 
 async function call(path, body) {
   const res = await fetch(`${API}${path}`, body === undefined ? {} : {

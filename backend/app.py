@@ -29,6 +29,10 @@ import db
 import ebay_account
 import notifications
 import support_agent
+try:                         # the LangGraph assistants (agent_graph.py); the customer chat works without them
+    import agent_graph
+except ImportError:
+    agent_graph = None
 import tracing
 from content_generator import draft_listing_copy
 
@@ -189,7 +193,8 @@ def api_support_chat():
     body = request.get_json(silent=True) or {}
     try:
         support_agent.check_rate(request.remote_addr or "unknown")
-        return jsonify(support_agent.chat(body.get("conversation_id"), body.get("message"), body.get("context_sku")))
+        args = (body.get("conversation_id"), body.get("message"), body.get("context_sku"))
+        return jsonify(agent_graph.customer_message(*args) if agent_graph else support_agent.chat(*args))
     except support_agent.TooMany as e:
         return jsonify({"error": str(e)}), 429
     except ValueError as e:
@@ -257,6 +262,39 @@ def api_support_knowledge_delete(entry_id):
 @app.route("/api/support/conversations/<conversation_id>", methods=["GET"])
 def api_support_conversation(conversation_id):
     return _support_errors(lambda: support_agent.get_conversation(conversation_id))
+
+
+def _ops(action):
+    if agent_graph is None:
+        return jsonify({"error": "The operations assistant needs LangGraph: pip install -r requirements.txt"}), 503
+    return _support_errors(action)
+
+
+@app.route("/api/ops/chat", methods=["POST"])
+def api_ops_chat():
+    """Admin: an instruction for the operations assistant. A change comes back pending, for approval."""
+    body = request.get_json(silent=True) or {}
+    return _ops(lambda: agent_graph.team_message(body.get("message"), body.get("thread_id"),
+                                                 support_agent.get_settings()["staff_name"]))
+
+
+@app.route("/api/ops/decide", methods=["POST"])
+def api_ops_decide():
+    """Admin: approve or reject the change a thread is waiting on."""
+    body = request.get_json(silent=True) or {}
+    return _ops(lambda: agent_graph.decide(body.get("thread_id"), body.get("decision")))
+
+
+@app.route("/api/ops/actions")
+def api_ops_actions():
+    """Admin: the changes the operations assistant proposed, and what became of each."""
+    return _ops(lambda: {"actions": agent_graph.recent_actions()})
+
+
+@app.route("/api/ops/flow")
+def api_ops_flow():
+    """Admin: the assistants' graph as a Mermaid flowchart."""
+    return _ops(lambda: {"mermaid": agent_graph.flow_mermaid()})
 
 
 @app.route("/api/support/messages/<int:message_id>/polish", methods=["POST"])
