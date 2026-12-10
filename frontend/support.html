@@ -263,6 +263,10 @@
     background: var(--blue-wash); color: var(--blue-deep); }
   .guard-tag.blocked { background: #fdecea; color: #8a1c1c; }
   .guard-note { font-size: 12px; color: var(--alert); margin-bottom: 2px; }
+  .memory-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+  .memory-list li { display: flex; gap: 8px; justify-content: space-between; align-items: flex-start; font-size: 13px; }
+  .link-button { background: none; border: 0; padding: 0; font: inherit; font-size: 12px; color: var(--blue);
+    text-decoration: underline; cursor: pointer; white-space: nowrap; }
   .bubble .meta { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: baseline; gap: 2px 10px; margin-top: 6px; }
   .bubble .meta .trace { margin-top: 0; }
   .review { margin-top: 4px; }
@@ -1026,6 +1030,8 @@ function renderProfile(c) {
       <dt>Email</dt><dd>${c.customer_email ? `<a href="mailto:${esc(c.customer_email)}">${esc(c.customer_email)}</a>` : "Not given yet"}</dd>
     </dl>
     ${c.handoff_summary ? `<h4>What they need</h4><div class="summary">${esc(c.handoff_summary)}</div>` : ""}
+    <h4>Remembered from earlier chats</h4>
+    <div id="profile-memory"><p class="muted-note">Loading…</p></div>
     <h4>Conversation</h4>
     <dl>
       <dt>Started</dt><dd>${esc(c.started_at.slice(0, 16))}</dd>
@@ -1036,6 +1042,26 @@ function renderProfile(c) {
     ${products.length ? `<div class="products">${products.map(p =>
         `<a href="/product?sku=${encodeURIComponent(p.sku)}" target="_blank" rel="noopener">${esc(p.title)}</a>`).join("")}</div>`
       : `<p class="muted-note">None linked yet.</p>`}`;
+  loadProfileMemory(c.id);
+}
+
+// What the assistant remembers about this customer (their browser), with a way to delete a fact.
+async function loadProfileMemory(id) {
+  try {
+    const { facts, days } = await call(`/support/conversations/${encodeURIComponent(id)}/memory`);
+    const box = $("profile-memory");
+    if (!box || id !== openId) return;
+    box.innerHTML = facts.length ? `<ul class="memory-list">${facts.map(f => `<li><span>${esc(f.text)}</span>
+        <button type="button" class="link-button" data-forget="${f.id}" aria-label="Delete this fact">Delete</button></li>`).join("")}</ul>
+        <p class="muted-note">Kept ${days} days on the customer's browser. The AI uses these to ask, not to assume.</p>`
+      : `<p class="muted-note">Nothing yet. The AI remembers a name, a vehicle and what they were looking for.</p>`;
+    box.querySelectorAll("[data-forget]").forEach(b => {
+      b.onclick = async () => {
+        try { await call(`/support/memory/${b.dataset.forget}/delete`, {}); loadProfileMemory(id); }
+        catch (e) { note(e.message, "error"); }
+      };
+    });
+  } catch { /* the profile works without it */ }
 }
 
 // Markdown links in replies, e.g. [Carburetor](/product?sku=...), become clickable. Text is escaped first,

@@ -63,6 +63,12 @@
     .sw-fb button:hover { border-color: #000; color: #000; }
     .sw-fb button.on { background: #000; color: #fff; border-color: #000; }
     .sw-fb svg { width: 14px; height: 14px; }
+    .sw-memory { margin-top: 8px; padding: 6px 10px; border-radius: 8px; background: #f5f5f3; font-size: 12.5px;
+      color: #3d3d3d; display: flex; gap: 8px; align-items: flex-start; }
+    .sw-memory[hidden] { display: none; }
+    .sw-memory span { flex: 1; }
+    .sw-forget { background: none; border: 0; padding: 0; font: inherit; color: #000; text-decoration: underline;
+      cursor: pointer; white-space: nowrap; }
   `;
   document.head.appendChild(style);
 
@@ -83,6 +89,7 @@
         <button class="sw-size" type="button"></button>
         <button class="sw-close" type="button" aria-label="Close chat">&times;</button></div>
       <div class="sw-note">You're chatting with an AI assistant. Ask for a person anytime.</div>
+      <div class="sw-memory" hidden><span></span><button type="button" class="sw-forget">Forget</button></div>
     </div>
     <div class="sw-log" aria-live="polite"></div>
     <div class="sw-foot">
@@ -99,6 +106,44 @@
   const send = panel.querySelector(".sw-send");
 
   function persist() { sessionStorage.setItem(STORE_KEY, JSON.stringify(saved)); }
+
+  // Memory: a random id for this browser, kept across visits, so the assistant can remember the basics a
+  // customer shared (their name, vehicle, what they were looking for). Without storage there's no memory,
+  // and the chat still works.
+  const VISITOR_KEY = "support_visitor";
+  const visitor = (() => {
+    try {
+      let id = localStorage.getItem(VISITOR_KEY);
+      if (!/^v_[0-9a-f]{24}$/.test(id || "")) {
+        id = "v_" + [...crypto.getRandomValues(new Uint8Array(12))].map(b => b.toString(16).padStart(2, "0")).join("");
+        localStorage.setItem(VISITOR_KEY, id);
+      }
+      return id;
+    } catch { return null; }
+  })();
+  const memoryBar = panel.querySelector(".sw-memory");
+
+  async function loadMemory() {
+    if (!visitor) return;
+    try {
+      const res = await fetch("/api/support/memory", { method: "POST", headers: { "Content-Type": "application/json" },
+                                                        body: JSON.stringify({ visitor_id: visitor }) });
+      const data = await res.json();
+      const facts = res.ok ? data.facts : [];
+      memoryBar.hidden = !facts.length;
+      memoryBar.querySelector("span").textContent = facts.length
+        ? `Remembered on this browser for ${data.days} days: ${facts.map(f => f.text).join(" · ")}` : "";
+    } catch { /* memory is a convenience: the chat works without it */ }
+  }
+
+  memoryBar.querySelector(".sw-forget").onclick = async () => {
+    try {
+      await fetch("/api/support/memory/forget", { method: "POST", headers: { "Content-Type": "application/json" },
+                                                  body: JSON.stringify({ visitor_id: visitor }) });
+      memoryBar.querySelector("span").textContent = "Forgotten. Nothing from earlier chats is kept now.";
+      setTimeout(() => { memoryBar.hidden = true; }, 3000);
+    } catch { /* try again later */ }
+  };
 
    // Plain text with product links, built as elements (never as HTML):
   // "[Title](/product?sku=X)" shows the title as the link; a bare "/product?sku=X" shows "View product".
@@ -259,7 +304,7 @@
       const res = await fetch("/api/support/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ conversation_id: saved.id, message: text,
+        body: JSON.stringify({ conversation_id: saved.id, message: text, visitor_id: visitor,
           context_sku: location.pathname === "/product" ? new URLSearchParams(location.search).get("sku") : null }),
       });
       const data = await res.json().catch(() => null);     // an error page from the server isn't JSON
@@ -281,6 +326,7 @@
       saved.waiting = data.needs_human;
       persist();
       schedulePoll();
+      loadMemory();
     } catch (e) {
       typing.remove();
       bubble("system", e.message === "Failed to fetch" ? "Can't reach the store right now. Please try again." : e.message);
@@ -295,6 +341,7 @@
     if (!saved.messages.length) bubble("assistant", config.greeting);
   }).catch(() => {});
   for (const m of saved.messages) show(m);
+  loadMemory();
 
   launch.onclick = () => setOpen(true);
   panel.querySelector(".sw-close").onclick = () => setOpen(false);

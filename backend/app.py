@@ -34,6 +34,7 @@ try:                         # the LangGraph assistants (agent_graph.py); the cu
 except ImportError:
     agent_graph = None
 import tracing
+import memory
 from content_generator import draft_listing_copy
 
 # One server for the whole website: pages, their CSS/JS (under /static)
@@ -193,12 +194,51 @@ def api_support_chat():
     body = request.get_json(silent=True) or {}
     try:
         support_agent.check_rate(request.remote_addr or "unknown")
-        args = (body.get("conversation_id"), body.get("message"), body.get("context_sku"))
+        args = (body.get("conversation_id"), body.get("message"), body.get("context_sku"), body.get("visitor_id"))
         return jsonify(agent_graph.customer_message(*args) if agent_graph else support_agent.chat(*args))
     except support_agent.TooMany as e:
         return jsonify({"error": str(e)}), 429
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
+
+
+@app.route("/api/support/memory", methods=["POST"])
+def api_support_memory():
+    """Public: what the assistant remembers about this browser's customer (by the chat window's visitor id)."""
+    body = request.get_json(silent=True) or {}
+    try:
+        support_agent.check_rate(request.remote_addr or "unknown")
+        return jsonify({"facts": memory.for_customer(body.get("visitor_id")), "days": memory.days()})
+    except support_agent.TooMany as e:
+        return jsonify({"error": str(e)}), 429
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+
+
+@app.route("/api/support/memory/forget", methods=["POST"])
+def api_support_memory_forget():
+    """Public: the customer asks the assistant to forget everything it remembers about them."""
+    body = request.get_json(silent=True) or {}
+    try:
+        support_agent.check_rate(request.remote_addr or "unknown")
+        return jsonify({"forgotten": memory.forget(body.get("visitor_id"))})
+    except support_agent.TooMany as e:
+        return jsonify({"error": str(e)}), 429
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+
+
+@app.route("/api/support/conversations/<conversation_id>/memory", methods=["GET"])
+def api_support_conversation_memory(conversation_id):
+    """Admin: what's remembered about the customer of a conversation."""
+    return jsonify({"facts": memory.for_conversation(conversation_id), "days": memory.days()})
+
+
+@app.route("/api/support/memory/<int:fact_id>/delete", methods=["POST"])
+def api_support_memory_delete(fact_id):
+    """Admin: delete one remembered fact."""
+    memory.delete_fact(fact_id)
+    return jsonify({"deleted": fact_id})
 
 
 @app.route("/api/support/chat/<conversation_id>/messages", methods=["GET"])

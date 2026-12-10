@@ -32,6 +32,8 @@ PUBLIC_API = {
     ("GET", "/api/support/config"),
     ("POST", "/api/support/chat"),
     ("POST", "/api/support/feedback"),
+    ("POST", "/api/support/memory"),            # by the browser's own visitor id: a customer sees only theirs
+    ("POST", "/api/support/memory/forget"),
 }
 PUBLIC_API_PREFIXES = (("GET", "/api/products/"), ("GET", "/api/support/chat/"))
 

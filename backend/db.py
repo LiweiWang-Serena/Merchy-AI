@@ -162,6 +162,17 @@ SCHEMA = [
         customer_rating INTEGER,
         review_score INTEGER)""",
     "CREATE INDEX IF NOT EXISTS idx_support_messages_conversation ON support_messages (conversation_id, id)",
+    # What returning customers told the assistant (memory.py), by the chat window's visitor id.
+    """CREATE TABLE IF NOT EXISTS support_memories (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        visitor_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        fact TEXT NOT NULL,
+        conversation_id TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL)""",
+    "CREATE INDEX IF NOT EXISTS idx_support_memories_visitor ON support_memories (visitor_id, expires_at)",
     # One row per AI reply: which model answered, timing, tokens, tools, errors (tracing.py)
     # Changes the operations assistant proposed on the admin page, and what became of each (agent_graph.py).
     """CREATE TABLE IF NOT EXISTS ops_actions (
@@ -205,7 +216,7 @@ SCHEMA = [
 TABLES = ["products", "orders", "inventory_movements", "app_meta", "listings", "sync_log",
           "draft_listings", "product_references", "ebay_account", "ebay_pending_consent",
           "ebay_imported_lines", "support_knowledge", "support_conversations", "support_messages",
-          "support_traces", "ops_actions"]
+          "support_traces", "ops_actions", "support_memories"]
 
 # Columns added after their table first shipped: databases created earlier
 # get them the next time the app starts. (table, column, type)
@@ -217,6 +228,7 @@ ADDED_COLUMNS = [
     ("support_messages", "customer_rating", "INTEGER"),   # the customer's thumbs up (1) or down (-1)
     ("support_messages", "review_score", "INTEGER"),      # the team's score from 1 to 5
     ("support_traces", "details_json", "TEXT"),           # examples used, listing context, fixed links
+    ("support_conversations", "visitor_id", "TEXT"),      # the chat window's browser id, for memory.py
 ]
 
 _schema_ready = set()

@@ -51,6 +51,7 @@ import db
 import notifications
 from escalation import reports_problem
 import guard
+import memory
 import retrieval
 import storefront
 import tracing
@@ -806,6 +807,7 @@ def _request_human(conversation_id, email, summary):
         conn.commit()
     finally:
         conn.close()
+    memory.remember_case(conversation_id, summary)          # an open case, if the chat window sent a visitor id
     notifications.notify(conversation_id, "A customer asked for a person",
                          [("What they need", summary), ("Email", email or "not given yet")])
     if prompt_version() in CONSENT_FIRST:
@@ -840,8 +842,9 @@ def check_rate(ip):
     recent.append(now)
 
 
-def chat(conversation_id, message, context_sku=None):
+def chat(conversation_id, message, context_sku=None, visitor_id=None):
     message = (message or "").strip()
+    visitor_id = visitor_id if memory.valid(visitor_id) else None      # the chat window's browser, for memory
     if not message:
         raise ValueError("Type a message first.")
     if len(message) > MAX_MESSAGE_CHARS:
@@ -853,8 +856,11 @@ def chat(conversation_id, message, context_sku=None):
             "SELECT 1 FROM support_conversations WHERE id = ?", (conversation_id,)).fetchone()
         if not known:
             conversation_id = "conv_" + secrets.token_hex(10)
-            conn.execute("INSERT INTO support_conversations (id, started_at, last_message_at) VALUES (?, ?, ?)",
-                         (conversation_id, _now(), _now()))
+            conn.execute("INSERT INTO support_conversations (id, started_at, last_message_at, visitor_id) "
+                         "VALUES (?, ?, ?, ?)", (conversation_id, _now(), _now(), visitor_id))
+        elif visitor_id:
+            conn.execute("UPDATE support_conversations SET visitor_id = ? WHERE id = ? AND visitor_id IS NULL",
+                         (visitor_id, conversation_id))
         count = conn.execute("SELECT COUNT(*) FROM support_messages WHERE conversation_id = ? AND role = 'customer'",
                              (conversation_id,)).fetchone()[0]
         if count >= MAX_MESSAGES_PER_CONVERSATION:
@@ -881,6 +887,10 @@ def chat(conversation_id, message, context_sku=None):
         conn.commit()
     finally:
         conn.close()
+    # Memory: what this browser's customer told us before (read first, so it's what came from earlier chats),
+    # then what this message adds.
+    remembered = memory.recall(visitor_id)
+    memory.remember_from_message(visitor_id, conversation_id, message)
 
     if remind:
         notifications.notify(conversation_id, "A customer is waiting for a reply",
@@ -910,6 +920,9 @@ def chat(conversation_id, message, context_sku=None):
             system = build_system_prompt(settings, knowledge, examples, version) + listing
             if waiting:
                 system += WAITING_NOTE
+            if remembered:
+                system += memory.prompt_note(remembered)
+                trace.details["memories"] = [f["id"] for f in remembered]
             flags = guard.scan_message(message)               # an attempt to change or reveal the instructions
             if flags:
                 system += guard.NOTE
@@ -919,6 +932,11 @@ def chat(conversation_id, message, context_sku=None):
             reply, fixed = tidy_links(reply)
             if fixed:
                 trace.details["fixed_links"] = fixed
+            # What they were looking for, for next time: the searches made for them and the page they asked from.
+            searches = [t["args"].get("query") for t in trace.tools
+                        if t.get("name") == "search_products" and isinstance(t.get("args"), dict)]
+            page = storefront.get_product(context_sku) if (visitor_id and context_sku) else None
+            memory.remember_needs(visitor_id, conversation_id, searches, page and page.get("title"))
             # A reply that breaks the store's rules never reaches the customer; the team sees it in the trace.
             problems = guard.check_reply(reply, instructions=_rules_text(version),
                                          allowed_texts=[k["content"] for k in knowledge] + [listing]
@@ -1353,6 +1371,7 @@ def resolve(conversation_id):
         conn.commit()
     finally:
         conn.close()
+    memory.resolve_cases(conversation_id)
     return get_conversation(conversation_id)
 
 

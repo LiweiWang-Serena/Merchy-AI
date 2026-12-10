@@ -56,6 +56,7 @@ class AgentState(TypedDict, total=False):
     message: str
     conversation_id: Optional[str]
     context_sku: Optional[str]
+    visitor_id: Optional[str]                    # the chat window's browser id, for memory
     staff: str
     route: str
     reply: str
@@ -285,7 +286,8 @@ def route(state):
 
 
 def support(state):
-    result = support_agent.chat(state.get("conversation_id"), state.get("message"), state.get("context_sku"))
+    result = support_agent.chat(state.get("conversation_id"), state.get("message"), state.get("context_sku"),
+                                state.get("visitor_id"))
     return {"result": result, "reply": result.get("reply") or ""}
 
 
@@ -649,10 +651,10 @@ def reset():
                 pass
 
 
-def customer_message(conversation_id, message, context_sku=None):
+def customer_message(conversation_id, message, context_sku=None, visitor_id=None):
     """A message from the chat window: through the router to the support agent."""
-    state = customer_graph().invoke({"channel": "customer", "message": message,
-                                     "conversation_id": conversation_id, "context_sku": context_sku})
+    state = customer_graph().invoke({"channel": "customer", "message": message, "conversation_id": conversation_id,
+                                     "context_sku": context_sku, "visitor_id": visitor_id})
     return state["result"]
 
 
