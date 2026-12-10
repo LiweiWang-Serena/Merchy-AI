@@ -574,6 +574,16 @@
     location.reload();
   });
   fit();
+  // ?ask=... in the address (the presentation's demo links): open the chat with the question filled in, ready to
+  // send with Enter. The address is tidied, so a reload doesn't fill it in again.
+  const asked = new URLSearchParams(location.search).get("ask");
+  if (asked) {
+    const url = new URL(location.href);
+    url.searchParams.delete("ask");
+    history.replaceState(null, "", url.pathname + url.search + url.hash);
+    saved.open = true;
+    setTimeout(() => { input.value = asked.slice(0, 1000); fit(); input.focus(); }, 0);
+  }
   if (saved.open) setOpen(true);
   else schedulePoll();
 })();

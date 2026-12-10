@@ -18,19 +18,22 @@
   .signin label { display: block; font-size: 13px; color: var(--dim); margin-bottom: 6px; }
   .signin button { width: 100%; margin-top: 16px; padding: 12px; }
   .signin .back { display: inline-block; margin-top: 28px; font-size: 13.5px; color: var(--dim); }
+  .signin input + label { margin-top: 16px; }
 </style>
 </head>
 <body>
 <main class="signin">
   <h1>Merchy-AI</h1>
   <p>Sign in to manage inventory, listings and reports.</p>
-  <label for="password">Admin password</label>
-  <input id="password" type="password" autocomplete="current-password" autofocus>
+  <label for="username">Username</label>
+  <input id="username" type="text" autocomplete="username" autocapitalize="off" spellcheck="false" autofocus>
+  <label for="password">Password</label>
+  <input id="password" type="password" autocomplete="current-password">
   <button class="primary" id="signin" type="button">Sign in</button>
   <div class="msg" id="msg" aria-live="polite"></div>
   <p class="hint" style="margin-top: 18px">
-    The password is set by ADMIN_PASSWORD in backend/.env. If you haven't set one, the terminal
-    running the server shows the password for this run.
+    The username and password are set by ADMIN_USERNAME and ADMIN_PASSWORD in backend/.env. If you
+    haven't set a password, the terminal running the server shows the one for this run.
   </p>
   <a class="back" href="/">Back to the store</a>
 </main>
@@ -42,10 +45,12 @@ const destination = next && next.startsWith("/admin") && !next.startsWith("//") 
 
 async function signIn() {
   const msg = document.getElementById("msg");
+  const username = document.getElementById("username").value.trim();
   const password = document.getElementById("password").value;
-  if (!password) {
+  if (!username || !password) {
     msg.className = "msg error";
-    msg.textContent = "Enter the admin password.";
+    msg.textContent = "Enter the username and the password.";
+    document.getElementById(username ? "password" : "username").focus();
     return;
   }
   document.getElementById("signin").disabled = true;
@@ -53,7 +58,7 @@ async function signIn() {
     const res = await fetch("/api/admin/login", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ password }),
+      body: JSON.stringify({ username, password }),
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || "Sign-in failed.");
@@ -67,7 +72,9 @@ async function signIn() {
   }
 }
 document.getElementById("signin").onclick = signIn;
-document.getElementById("password").onkeydown = e => { if (e.key === "Enter") signIn(); };
+for (const id of ["username", "password"]) {
+  document.getElementById(id).onkeydown = e => { if (e.key === "Enter") signIn(); };
+}
 </script>
 </body>
 </html>

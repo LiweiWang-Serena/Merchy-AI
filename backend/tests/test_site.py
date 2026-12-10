@@ -39,12 +39,31 @@ def test_admin_api_needs_sign_in_but_the_shop_api_does_not():
         assert client.get("/api/store/best-sellers").status_code == 200
 
 
-def test_only_the_right_password_signs_in_and_sign_out_works():
+def test_the_username_ignores_case_but_the_password_does_not():
+    with temp_database():
+        app, client = app_module.app, app_module.app.test_client()
+        saved = app.config["ADMIN_USERNAME"], app.config["ADMIN_PASSWORD"]
+        app.config["ADMIN_USERNAME"], app.config["ADMIN_PASSWORD"] = "MERCHY-AI", "123456"
+        try:
+            wrong_user = client.post("/api/admin/login", json={"username": "someone", "password": "123456"})
+            wrong_password = client.post("/api/admin/login", json={"username": "MERCHY-AI", "password": "1234567"})
+            assert wrong_user.status_code == wrong_password.status_code == 401
+            assert wrong_user.get_json() == wrong_password.get_json()          # doesn't say which one was wrong
+            assert client.post("/api/admin/login", json={"username": "MERCHY-AI", "password": "123456 "}).status_code == 401
+            assert client.post("/api/admin/login", json={"username": " merchy-ai ", "password": "123456"}).status_code == 200
+        finally:
+            app.config["ADMIN_USERNAME"], app.config["ADMIN_PASSWORD"] = saved
+
+
+def test_only_the_right_username_and_password_sign_in_and_sign_out_works():
     with temp_database():
         client = app_module.app.test_client()
-        assert client.post("/api/admin/login", json={"password": "admin"}).status_code == 401
-        password = app_module.app.config["ADMIN_PASSWORD"]
-        assert client.post("/api/admin/login", json={"password": password}).status_code == 200
+        username, password = app_module.app.config["ADMIN_USERNAME"], app_module.app.config["ADMIN_PASSWORD"]
+        assert client.post("/api/admin/login", json={"username": username, "password": "admin"}).status_code == 401
+        assert client.post("/api/admin/login", json={"username": "admin", "password": password}).status_code == 401
+        assert client.post("/api/admin/login", json={"password": password}).status_code == 401   # the username is required
+        assert client.get("/api/inventory").status_code == 401
+        assert client.post("/api/admin/login", json={"username": username, "password": password}).status_code == 200
         assert client.get("/api/inventory").status_code == 200
         assert client.get("/admin").status_code == 200
         client.get("/admin/logout")

@@ -95,8 +95,8 @@ def react_shop(path="index.html"):
 @app.route("/api/admin/login", methods=["POST"])
 def api_admin_login():
     body = request.get_json(silent=True) or {}
-    if not auth.check_password(app, body.get("password")):
-        return jsonify({"error": "That password isn't right."}), 401
+    if not auth.check_login(app, body.get("username"), body.get("password")):
+        return jsonify({"error": "That username or password isn't right."}), 401
     session.clear()
     session["admin"] = True
     return jsonify({"ok": True})
@@ -705,6 +705,7 @@ if __name__ == "__main__":
     print("\n  Shop:   http://127.0.0.1:5050/")
     print("  Admin:  http://127.0.0.1:5050/admin")
     print(f"  Database: {db.describe()}")
+    print(f"  Admin username: {app.config['ADMIN_USERNAME']}")
     if app.config["ADMIN_PASSWORD_GENERATED"]:
         print(f"  Admin password for this run: {app.config['ADMIN_PASSWORD']}")
         print("  (Set ADMIN_PASSWORD in backend/.env to choose a permanent one.)\n")
