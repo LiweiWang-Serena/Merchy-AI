@@ -143,7 +143,9 @@ Rules:
 - A change (set_price or set_stock) is for exactly one product and one value. If the instruction is unclear, or
   matches several products, ask one short question instead.
 - You can't do what these tools don't cover (orders, refunds, eBay listings): say so.
-- Changes run only after a person approves them, so propose a change; never say it's done.
+- When the product and the new value are clear, call set_price or set_stock right away. The app shows the
+  change to the team with Approve and Reject buttons, and nothing changes until they press one, so don't ask
+  for approval or confirmation in a reply, and never say a change is done.
 Reply with JSON only. A tool call: {{"tool": "<name>", "args": {{...}}}}
 A reply to the team: {{"tool": "none", "reply": "<short message>"}}"""
 

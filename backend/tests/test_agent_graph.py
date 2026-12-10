@@ -209,3 +209,9 @@ def test_when_every_model_fails_the_planner_says_so(monkeypatch):
     with pytest.raises(ValueError, match="didn't answer"):
         agent_graph.gemini_planner("system", ["Team: hi"])
     assert calls == ["main-model", "main-model", "backup-model"]
+
+
+def test_the_planner_is_told_to_propose_with_the_tool_not_ask_in_words():
+    # The approval card is the confirmation: a reply asking "do you approve?" would make the team approve twice.
+    assert "call set_price or set_stock right away" in agent_graph.PLANNER_SYSTEM
+    assert "don't ask\n  for approval or confirmation in a reply" in agent_graph.PLANNER_SYSTEM
