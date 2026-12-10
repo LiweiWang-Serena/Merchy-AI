@@ -1,6 +1,8 @@
 """The assistants as a LangGraph graph (agent_graph.py): routing by channel, the operations agent's lookups
 and proposals, approval with interrupt(), the audit log, and the thread's memory. The planner is scripted:
 no network."""
+from types import SimpleNamespace
+
 import pytest
 
 pytest.importorskip("langgraph")
@@ -166,3 +168,44 @@ def test_a_paused_change_survives_a_restart(monkeypatch):
             assert done["reply"].startswith("Done.") and _product("CARB-H")["price"] == 33.0
     finally:
         agent_graph.reset()
+
+
+def _fake_genai(monkeypatch, failures):
+    """A stand-in for google-genai whose first `failures` calls fail, recording the models asked."""
+    calls, made = [], []
+
+    class Models:
+        def generate_content(self, model, contents, config):
+            calls.append(model)
+            if len(calls) <= failures:
+                raise RuntimeError("503 UNAVAILABLE")
+            return SimpleNamespace(text='{"tool": "none", "reply": "ok"}')
+
+    class Client:
+        def __init__(self, api_key):
+            made.append(api_key)
+            self.models = Models()
+
+    monkeypatch.setattr(agent_graph, "_genai", lambda: (SimpleNamespace(Client=Client),
+                                                       SimpleNamespace(GenerateContentConfig=lambda **kw: kw)))
+    monkeypatch.setattr(agent_graph, "_planner_client", None)
+    monkeypatch.setattr(agent_graph.time, "sleep", lambda seconds: None)
+    for name, value in (("GEMINI_API_KEY", "key"), ("SUPPORT_PROVIDER", "gemini"), ("SUPPORT_MODEL", "main-model"),
+                        ("SUPPORT_FALLBACK_MODEL", "backup-model")):
+        monkeypatch.setenv(name, value)
+    return calls, made
+
+
+def test_the_planner_keeps_one_client_retries_and_then_uses_the_backup_model(monkeypatch):
+    calls, made = _fake_genai(monkeypatch, failures=2)
+    assert agent_graph.gemini_planner("system", ["Team: hi"]) == {"tool": "none", "reply": "ok"}
+    assert agent_graph.gemini_planner("system", ["Team: again"]) == {"tool": "none", "reply": "ok"}
+    assert calls == ["main-model", "main-model", "backup-model", "main-model"]
+    assert made == ["key"]                       # one client, kept between calls
+
+
+def test_when_every_model_fails_the_planner_says_so(monkeypatch):
+    calls, _ = _fake_genai(monkeypatch, failures=9)
+    with pytest.raises(ValueError, match="didn't answer"):
+        agent_graph.gemini_planner("system", ["Team: hi"])
+    assert calls == ["main-model", "main-model", "backup-model"]

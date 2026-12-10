@@ -24,6 +24,7 @@ import operator
 import os
 import sqlite3
 import threading
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -147,24 +148,45 @@ Reply with JSON only. A tool call: {{"tool": "<name>", "args": {{...}}}}
 A reply to the team: {{"tool": "none", "reply": "<short message>"}}"""
 
 
+_planner_client = None     # (api key, google-genai Client): kept, because a Client closes its connection
+                           # when it is garbage-collected, even in the middle of a request
+
+
+def _genai():
+    """The google-genai module and its types, imported when first needed (tests replace this)."""
+    from google import genai
+    from google.genai import types
+    return genai, types
+
+
+def _client(key):
+    global _planner_client
+    if _planner_client is None or _planner_client[0] != key:
+        _planner_client = (key, _genai()[0].Client(api_key=key))
+    return _planner_client[1]
+
+
 def gemini_planner(system, steps):
-    """One planning step from Gemini, as a dict."""
+    """One planning step from Gemini, as a dict. Like the support agent: one retry, then the backup model."""
     key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not key:
         raise ValueError("The operations assistant needs GEMINI_API_KEY.")
-    from google import genai
-    from google.genai import types
-    model = (os.environ.get("OPS_MODEL") or (support_agent.model() if support_agent.provider() == "gemini" else "")
-             or support_agent.DEFAULT_GEMINI_MODEL)
-    try:
-        response = genai.Client(api_key=key).models.generate_content(
-            model=model, contents="\n\n".join(steps),
-            config=types.GenerateContentConfig(system_instruction=system, temperature=0,
-                                               response_mime_type="application/json"))
-        return json.loads(response.text)
-    except Exception as e:
-        logger.warning("Operations planner failed (%s): %s: %s", model, type(e).__name__, e)
-        raise ValueError("The AI service didn't answer. Try again in a moment.")
+    main = (os.environ.get("OPS_MODEL") or (support_agent.model() if support_agent.provider() == "gemini" else "")
+            or support_agent.DEFAULT_GEMINI_MODEL)
+    backup = os.environ.get("SUPPORT_FALLBACK_MODEL", "").strip()
+    types = _genai()[1]
+    for attempt, model in enumerate([main, main] + ([backup] if backup and backup != main else [])):
+        try:
+            response = _client(key).models.generate_content(
+                model=model, contents="\n\n".join(steps),
+                config=types.GenerateContentConfig(system_instruction=system, temperature=0,
+                                                   response_mime_type="application/json"))
+            return json.loads(response.text)
+        except Exception as e:
+            logger.warning("Operations planner failed (%s, try %d): %s: %s", model, attempt + 1, type(e).__name__, e)
+            if attempt == 0:
+                time.sleep(1)
+    raise ValueError("The AI service didn't answer. Try again in a moment.")
 
 
 PLANNER = gemini_planner
