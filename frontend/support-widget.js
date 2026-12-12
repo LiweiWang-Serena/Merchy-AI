@@ -1,5 +1,7 @@
 // The shop's AI support chat. Add to any shop page with
 //   <script src="/static/support-widget.js"></script>
+// or, to make the chat the page itself (the home page), put a <div id="chat-page"></div> where it goes and
+//   <script src="/static/support-widget.js" data-layout="page"></script>
 // The conversation is kept for this browser tab, so it follows the customer from page to page; a random
 // visitor id kept in the browser lets the assistant remember the basics a customer shared (their name,
 // vehicle, what they were looking for). Replies are shown as plain text (never as HTML); product links in
@@ -8,6 +10,8 @@
 // it helped; clicking the same thumb again takes the rating back.
 
 (function () {
+  // Page layout: the chat fills its place on the page and stays open (no floating button, no close).
+  const PAGE = Boolean(document.currentScript && document.currentScript.dataset.layout === "page");
   const STORE_KEY = "support_chat";
   const saved = JSON.parse(sessionStorage.getItem(STORE_KEY) || "null") ||
                 { id: null, messages: [], open: false, lastId: 0, waiting: false };
@@ -144,6 +148,13 @@
       .sw-launch { right: 14px; bottom: calc(14px + env(safe-area-inset-bottom)); }
       .sw-compose textarea { font-size: 16px; }
     }
+
+    .sw-root.sw-page { height: 100%; }
+    .sw-page .sw-launch { display: none !important; }
+    .sw-page .sw-panel, .sw-page .sw-panel.sw-large { position: relative; inset: auto; z-index: auto; width: 100%;
+      max-width: 860px; height: 100%; max-height: none; margin: 0 auto; font-size: 15.5px;
+      box-shadow: 0 10px 32px rgba(0,0,0,.08); }
+    .sw-page .sw-size, .sw-page .sw-close { display: none; }
     @media (prefers-reduced-motion: reduce) { .sw-typing i { animation: none; opacity: .7; } }
   `;
   document.head.appendChild(style);
@@ -194,7 +205,8 @@
           <button type="button" class="sw-human">Talk to a person</button></div>
       </div>
     </section>`;
-  document.body.append(root);
+  if (PAGE) root.classList.add("sw-page");
+  (PAGE && document.getElementById("chat-page") || document.body).append(root);
 
   const launch = root.querySelector(".sw-launch");
   const panel = root.querySelector(".sw-panel");
@@ -412,6 +424,7 @@
   }
 
   function setOpen(open) {
+    if (PAGE) open = true;          // the page's chat doesn't close
     saved.open = open;
     persist();
     panel.hidden = !open;
@@ -584,6 +597,6 @@
     saved.open = true;
     setTimeout(() => { input.value = asked.slice(0, 1000); fit(); input.focus(); }, 0);
   }
-  if (saved.open) setOpen(true);
+  if (saved.open || PAGE) setOpen(true);
   else schedulePoll();
 })();
