@@ -4,7 +4,7 @@
 
 (function () {
   const PAGES = [
-    { href: "/admin", label: "Overview" },
+    { href: "/admin/overview", label: "Overview" },
     { href: "/admin/inventory", label: "Inventory", alsoActiveOn: ["/admin/item"] },
     { href: "/admin/add", label: "Add product" },
     { href: "/admin/listings", label: "Listings", alsoActiveOn: ["/admin/ebay-draft"] },
@@ -13,6 +13,10 @@
     { href: "/admin/reports", label: "Reports" },
     { href: "/admin/research", label: "Research" },
   ];
+
+  // The pages shown in the navigation. Only the support desk for now; the others still work at their
+  // addresses. To show one again, add its href here.
+  const SHOWN = ["/admin/support"];
 
   const current = location.pathname.replace(/\/+$/, "") || "/";
 
@@ -60,7 +64,7 @@
   `;
   document.head.appendChild(style);
 
-  const links = PAGES.map(page => {
+  const links = PAGES.filter(page => SHOWN.includes(page.href)).map(page => {
     const active = page.href === current || (page.alsoActiveOn || []).includes(current);
     return `<a href="${page.href}"${active ? ' class="active" aria-current="page"' : ""}>${page.label}</a>`;
   }).join("");

@@ -14,10 +14,14 @@ from tests.test_store_import import temp_database, admin_client
 
 
 def test_shop_pages_and_assets_are_public():
+    # The course demo build: the home page is the chat, and the other shop pages go to it.
     with temp_database():
         client = app_module.app.test_client()
-        for path in ("/", "/product?sku=X", "/cart", "/checkout", "/static/store.css", "/static/cart.js"):
+        for path in ("/", "/static/store.css", "/static/cart.js"):
             assert client.get(path).status_code == 200, path
+        for path in ("/product?sku=X", "/cart", "/checkout"):
+            resp = client.get(path)
+            assert resp.status_code == 302 and resp.headers["Location"] == "/", path
 
 
 def test_admin_pages_send_you_to_sign_in_and_back():
@@ -65,7 +69,9 @@ def test_only_the_right_username_and_password_sign_in_and_sign_out_works():
         assert client.get("/api/inventory").status_code == 401
         assert client.post("/api/admin/login", json={"username": username, "password": password}).status_code == 200
         assert client.get("/api/inventory").status_code == 200
-        assert client.get("/admin").status_code == 200
+        home = client.get("/admin")
+        assert home.status_code == 302 and home.headers["Location"].endswith("/admin/support")
+        assert client.get("/admin/support").status_code == 200
         client.get("/admin/logout")
         assert client.get("/api/inventory").status_code == 401
 
@@ -129,3 +135,18 @@ def test_the_react_shop_explains_how_to_build_it_until_it_is_built():
         (dist.parent / "secret-for-test.txt").unlink(missing_ok=True)
         if not had_build:
             shutil.rmtree(dist)
+
+
+
+def test_the_demo_is_the_chat_in_front_and_the_support_desk_behind():
+    with temp_database():
+        client = app_module.app.test_client()
+        page = client.get("/")
+        assert b'data-layout="page"' in page.data and b"product-grid" not in page.data
+        asked = client.get("/product?sku=X&ask=Do+you+have+brake+pads%3F")
+        assert asked.headers["Location"] == "/?ask=Do+you+have+brake+pads%3F"   # a slide's question is kept
+        app = app_module.app
+        client.post("/api/admin/login", json={"username": app.config["ADMIN_USERNAME"], "password": app.config["ADMIN_PASSWORD"]})
+        for path in ("/admin/overview", "/admin/inventory", "/admin/add", "/admin/listings", "/admin/reports"):
+            resp = client.get(path)
+            assert resp.status_code == 302 and resp.headers["Location"] == "/admin/support", path

@@ -45,24 +45,17 @@ app = Flask(__name__, static_folder=str(FRONTEND_DIR), static_url_path="/static"
 auth.init_app(app)
 
 PAGES = {
-    # Shop (public)
+    # Shop (public). This build for the course demo is only the chat on the home page; the other shop
+    # pages go to it (DEMO_SHOP_HIDDEN).
     "/": "store.html",
-    "/product": "product.html",
-    "/cart": "cart.html",
-    "/checkout": "checkout.html",
-    # Admin (sign-in required, enforced in auth.py)
+    # Admin (sign-in required, enforced in auth.py). This build for the course demo keeps only the
+    # support desk; the other admin pages are listed in DEMO_HIDDEN and go to it.
     "/admin/login": "login.html",
-    "/admin": "overview.html",
-    "/admin/inventory": "inventory.html",
-    "/admin/item": "inventory-item.html",
-    "/admin/add": "new-item.html",
-    "/admin/listings": "dashboard.html",
-    "/admin/ebay": "ebay.html",
     "/admin/support": "support.html",
-    "/admin/reports": "reports.html",
-    "/admin/research": "market-research.html",
-    "/admin/ebay-draft": "create-listing.html",
 }
+
+DEMO_HIDDEN = ["/admin/overview", "/admin/inventory", "/admin/item", "/admin/add", "/admin/listings",
+               "/admin/ebay", "/admin/reports", "/admin/research", "/admin/ebay-draft"]
 
 
 def _page(filename):
@@ -74,6 +67,35 @@ def _page(filename):
 for _route, _filename in PAGES.items():
     app.add_url_rule(_route, endpoint="page_" + _filename.replace(".", "_").replace("-", "_"),
                      view_func=_page(_filename))
+
+
+@app.route("/admin")
+def admin_home():
+    # The support desk is the admin's front page, and where sign-in lands.
+    return redirect("/admin/support")
+
+
+def _to_support():
+    return redirect("/admin/support")
+
+
+DEMO_SHOP_HIDDEN = ["/product", "/cart", "/checkout"]
+
+
+def _to_chat():
+    # A link that carries a question (?ask=...) keeps it, so the chat opens with it filled in.
+    from urllib.parse import urlencode
+    ask = request.args.get("ask")
+    return redirect("/?" + urlencode({"ask": ask}) if ask else "/")
+
+
+for _shop in DEMO_SHOP_HIDDEN:
+    app.add_url_rule(_shop, endpoint="hidden_" + _shop.strip("/"), view_func=_to_chat)
+
+
+for _hidden in DEMO_HIDDEN:
+    app.add_url_rule(_hidden, endpoint="hidden_" + _hidden.strip("/").replace("/", "_").replace("-", "_"),
+                     view_func=_to_support)
 
 
 # The React + TypeScript version of the shop home page (frontend-react/),
