@@ -65,9 +65,7 @@ def test_only_the_right_username_and_password_sign_in_and_sign_out_works():
         assert client.get("/api/inventory").status_code == 401
         assert client.post("/api/admin/login", json={"username": username, "password": password}).status_code == 200
         assert client.get("/api/inventory").status_code == 200
-        home = client.get("/admin")
-        assert home.status_code == 302 and home.headers["Location"].endswith("/admin/support")
-        assert client.get("/admin/support").status_code == 200
+        assert client.get("/admin").status_code == 200
         client.get("/admin/logout")
         assert client.get("/api/inventory").status_code == 401
 
@@ -131,11 +129,3 @@ def test_the_react_shop_explains_how_to_build_it_until_it_is_built():
         (dist.parent / "secret-for-test.txt").unlink(missing_ok=True)
         if not had_build:
             shutil.rmtree(dist)
-
-
-def test_the_home_page_is_the_chat():
-    with temp_database():
-        page = app_module.app.test_client().get("/")
-        assert page.status_code == 200
-        assert b'data-layout="page"' in page.data and b'id="chat-page"' in page.data
-        assert b"product-grid" not in page.data

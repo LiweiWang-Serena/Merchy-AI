@@ -52,7 +52,7 @@ PAGES = {
     "/checkout": "checkout.html",
     # Admin (sign-in required, enforced in auth.py)
     "/admin/login": "login.html",
-    "/admin/overview": "overview.html",
+    "/admin": "overview.html",
     "/admin/inventory": "inventory.html",
     "/admin/item": "inventory-item.html",
     "/admin/add": "new-item.html",
@@ -74,13 +74,6 @@ def _page(filename):
 for _route, _filename in PAGES.items():
     app.add_url_rule(_route, endpoint="page_" + _filename.replace(".", "_").replace("-", "_"),
                      view_func=_page(_filename))
-
-
-@app.route("/admin")
-def admin_home():
-    # The support desk is the admin's front page (and where sign-in lands); the other admin pages keep
-    # their addresses, they're just not in the navigation (frontend/nav.js, SHOWN).
-    return redirect("/admin/support")
 
 
 # The React + TypeScript version of the shop home page (frontend-react/),
